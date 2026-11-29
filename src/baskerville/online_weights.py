@@ -371,11 +371,16 @@ class WindowAlignmentHook:
        ``trainer.sample_weights[di]`` (created as ones if the run has no sample
        weights), so it is saved and restored with the checkpoint.
 
-    Step: ``eps_rel`` x ||theta|| by default (relative, recomputed each update), or an
-    absolute ``eps`` when given. At each refresh step, with ``check``, the FD derivative
-    of the training-batch loss along the direction (the sum the per-window a_i make up)
-    is compared with the exact d . grad L_train on the same batch and dropout masks; a
-    ratio far from 1 means the step is not resolved (``check_action`` "warn" / "abort").
+    Step: ``eps_rel`` x ||theta|| (relative, recomputed each update; default 1e-4), or
+    the absolute ``eps`` with ``eps_rel=None``. At each refresh step, with ``check``, the
+    FD derivative of the training-batch loss along the direction (the sum the
+    per-window a_i make up) is compared with the exact d . grad L_train on the same
+    batch and dropout masks. The error |FD - exact| is judged relative to
+    |grad L_train| (the largest directional derivative), so a direction nearly
+    orthogonal to the training gradient (small exact value, ratio ill-defined) is not
+    flagged; above ``check_tol`` the step is not resolved (``check_action`` "warn",
+    the default for real runs, or "abort"). Both the ratio and the normalised error are
+    logged.
 
     Logs (out_dir): ``window_weights.tsv`` one row per step (alignment and weight
     statistics; ``fd_check_ratio`` on refresh steps); ``window_steer.tsv`` one row per
@@ -410,7 +415,7 @@ class WindowAlignmentHook:
         eps_rel: float = 1e-4,
         fd_dtype: str = "auto",
         check: bool = True,
-        check_tol: float = 0.2,
+        check_tol: float = 0.05,
         check_action: str = "warn",
         warmup_steps: int = 0,
         lo: float = 0.2,
@@ -440,8 +445,10 @@ class WindowAlignmentHook:
             )
         if not 0 <= ema < 1:
             raise ValueError("ema must be in [0, 1)")
-        if eps is None and (eps_rel is None or eps_rel <= 0):
-            raise ValueError("set eps_rel > 0 (relative step) or an absolute eps")
+        if eps_rel is not None and eps_rel <= 0:
+            raise ValueError("eps_rel must be > 0 (or None with an absolute eps)")
+        if eps_rel is None and (eps is None or eps <= 0):
+            raise ValueError("set eps_rel > 0 (relative step) or eps_rel=None with an absolute eps > 0")
         self.eta, self.every, self.refresh_every = eta, every, refresh_every
         self.direction_batches, self.steer = direction_batches, steer
         self.eps, self.eps_rel, self.fd_dtype = eps, eps_rel, fd_dtype
@@ -551,9 +558,11 @@ class WindowAlignmentHook:
         return self.seed * 1_000_003 + step * 64 + 63
 
     def step_size(self, trainer):
-        if self.eps is not None:
-            return self.eps
-        return self.eps_rel * theta_norm(trainer)
+        """eps_rel x ||theta|| when eps_rel is set (relative wins, as in
+        GradientAlignmentHook), else the absolute eps."""
+        if self.eps_rel is not None:
+            return self.eps_rel * theta_norm(trainer)
+        return self.eps
 
     def part_gradient(self, trainer, part, step):
         """(unit gradient, |gradient|, mean loss, meta batches) of one steering part:
@@ -652,6 +661,7 @@ class WindowAlignmentHook:
         with trainer.frozen_norm_stats():
             y = trainer.forward(batch, rng_seed=self.fd_seed(step), grad=True, dtype=dtype)
             trainer.loss_from_pred(y, batch, di=self.di, dtype=dtype).backward()
+        grads = [p.grad.detach().float() for p in params if p.grad is not None]
         exact = float(
             sum(
                 (p.grad.detach().float() * d).sum()
@@ -659,18 +669,21 @@ class WindowAlignmentHook:
                 if p.grad is not None
             )
         )
+        g_norm = float(torch.sqrt(sum((g * g).sum() for g in grads)))
         for p in params:
             p.grad = None
         ratio = fd / exact if exact else float("nan")
-        if not (abs(ratio - 1) <= self.check_tol):
+        err = abs(fd - exact) / g_norm if g_norm > 0 else float("nan")
+        if not (err <= self.check_tol):
             msg = (
                 f"window weights, step {step}: FD derivative of the training loss {fd:.4g} vs exact "
-                f"{exact:.4g} (ratio {ratio:.3g}); the finite difference isn't resolved (fd_dtype / eps_rel)"
+                f"{exact:.4g} (|error| / |grad L_train| = {err:.3g}, ratio {ratio:.3g}); the finite "
+                "difference isn't resolved (fd_dtype / eps_rel)"
             )
             if self.check_action == "abort":
                 raise RuntimeError(msg)
             warnings.warn(msg)
-        return ratio
+        return ratio, err
 
     def alignment(self, trainer, batch, direction, step, eps=None, dtype=None, return_fd=False):
         """(a for the batch windows, their seq_index): d/dw_i of the central
@@ -716,12 +729,12 @@ class WindowAlignmentHook:
         if stale:
             self.refresh(trainer, step)
         a = idx = None
-        ratio = float("nan")
+        ratio = check_err = float("nan")
         eps = self.step_size(trainer)
         if self.direction is not None:
             a, idx, fd = self.alignment(trainer, batch, self.direction, step, eps, return_fd=True)
             if stale and self.check:
-                ratio = self.check_ratio(trainer, batch, self.direction, step, eps, fd)
+                ratio, check_err = self.check_ratio(trainer, batch, self.direction, step, eps, fd)
         rms = float(a.pow(2).mean().sqrt()) if a is not None else float("nan")
         skipped = a is None or not torch.isfinite(a).all() or not math.isfinite(rms)
         if skipped:
@@ -753,6 +766,7 @@ class WindowAlignmentHook:
             "skipped": int(skipped),
             "eps": eps,
             "fd_check_ratio": ratio,
+            "fd_check_err": check_err,
             "n_windows": 0 if idx is None else len(idx),
             "a_mean": float("nan") if a is None else float(a.mean()),
             "a_rms": rms,

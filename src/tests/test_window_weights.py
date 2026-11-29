@@ -46,7 +46,7 @@ class CompareWindowAlignment:
     def before_step(self, trainer, batch, di):
         if trainer._step != 1:
             return
-        hook = WindowAlignmentHook(fd_dtype=CompareWindowAlignment.dtype, direction_batches=2, eps=1e-3)
+        hook = WindowAlignmentHook(fd_dtype=CompareWindowAlignment.dtype, direction_batches=2, eps=1e-3, eps_rel=None)
         hook.refresh(trainer, 1)
         direction = hook.direction
         a_fd, idx = hook.alignment(trainer, batch, direction, 1)
@@ -147,7 +147,7 @@ def test_with_train_window_subset(tmp_path, data_dir):
 
 def test_bad_arguments():
     for kw in ({"steer": {"eqtl": 1.0}}, {"steer": {}}, {"refresh_every": 0}, {"lo": 1.5}, {"fd_dtype": "x"},
-               {"lo": 0.0}, {"ema": 1.0}, {"ema": -0.1}, {"eps": None, "eps_rel": 0}):
+               {"lo": 0.0}, {"ema": 1.0}, {"ema": -0.1}, {"eps_rel": 0}, {"eps_rel": None}, {"eps_rel": None, "eps": 0}):
         with pytest.raises(ValueError):
             WindowAlignmentHook(**kw)
 
@@ -226,10 +226,11 @@ def test_scale_is_the_ema_of_rms(tmp_path, data_dir):
 def test_check_flags_an_unresolved_finite_difference(tmp_path, data_dir):
     good = run(tmp_path, data_dir, "good", params_for(tmp_path, data_dir, table=ONES, epochs=1,
                                                       hook=hook_spec(CLS, eta=0.1, direction_batches=1)))
-    r = pd.read_csv(good / "window_weights.tsv", sep="\t").fd_check_ratio.dropna()
-    assert len(r) and (abs(r - 1) < 0.05).all()
+    log = pd.read_csv(good / "window_weights.tsv", sep="\t")
+    r, e = log.fd_check_ratio.dropna(), log.fd_check_err.dropna()
+    assert len(r) and (abs(r - 1) < 0.05).all() and (e < 0.01).all()
     # bf16 forwards at a tiny step: the difference is lost in rounding
-    bad = hook_spec(CLS, eta=0.1, direction_batches=1, fd_dtype="bfloat16", eps=1e-7, check_action="abort")
+    bad = hook_spec(CLS, eta=0.1, direction_batches=1, fd_dtype="bfloat16", eps=1e-7, eps_rel=None, check_action="abort")
     with pytest.raises(RuntimeError, match="isn't resolved"):
         run(tmp_path, data_dir, "bad", params_for(tmp_path, data_dir, table=ONES, epochs=1, hook=bad))
 
@@ -278,3 +279,39 @@ def test_non_poisson_mn_loss_gets_a_clear_message():
 
     with pytest.raises(ValueError, match="poisson_mn"):
         WindowAlignmentHook()._weights(T())
+
+
+class OrthogonalCheck(WindowAlignmentHook):
+    """At step 1: a direction orthogonal to the training gradient; its tiny exact value
+    must not trip the check (the error is judged against |grad L_train|)."""
+
+    result = None
+
+    def before_step(self, trainer, batch, di):
+        if trainer._step != 1:
+            OrthogonalCheck.result = OrthogonalCheck.result
+            return
+        params = trainer.trainable_params()
+        for p in params:
+            p.grad = None
+        with trainer.frozen_norm_stats():
+            y = trainer.forward(batch, rng_seed=self.fd_seed(1), grad=True, dtype=torch.float32)
+            trainer.loss_from_pred(y, batch, dtype=torch.float32).backward()
+        g = [p.grad.detach().float().clone() for p in params]
+        for p in params:
+            p.grad = None
+        r = [torch.randn_like(x) for x in g]
+        dot = sum((a * b).sum() for a, b in zip(r, g)) / sum((x * x).sum() for x in g)
+        d = [a - dot * b for a, b in zip(r, g)]  # orthogonal to g
+        n = torch.sqrt(sum((x * x).sum() for x in d))
+        d = [x / n for x in d]
+        _, _, fd = self.alignment(trainer, batch, d, 1, return_fd=True)
+        OrthogonalCheck.result = self.check_ratio(trainer, batch, d, 1, self.step_size(trainer), fd)
+
+
+def test_check_does_not_flag_an_orthogonal_direction(tmp_path, data_dir):
+    OrthogonalCheck.result = None
+    hook = hook_spec(f"{__name__}:OrthogonalCheck", check_action="abort", direction_batches=1)
+    run(tmp_path, data_dir, "orth", params_for(tmp_path, data_dir, table=ONES, epochs=1, hook=hook))
+    ratio, err = OrthogonalCheck.result
+    assert err < 0.05  # resolved, though the ratio of two near-zero numbers is meaningless

@@ -1273,7 +1273,14 @@ class Trainer:
             if rng is not None:
                 torch.set_rng_state(rng["torch"].cpu())
                 if rng.get("cuda") is not None and torch.cuda.is_available():
-                    torch.cuda.set_rng_state_all([t.cpu() for t in rng["cuda"]])
+                    if len(rng["cuda"]) == torch.cuda.device_count():
+                        torch.cuda.set_rng_state_all([t.cpu() for t in rng["cuda"]])
+                    else:
+                        print(
+                            f"warning: checkpoint has {len(rng['cuda'])} CUDA RNG states but "
+                            f"{torch.cuda.device_count()} devices are visible; CUDA RNG not "
+                            "restored (dropout masks after this resume differ)"
+                        )
                 _set_numpy_rng_state(rng["numpy"])
                 random.setstate(tuple(rng["python"][:1]) + (tuple(rng["python"][1]),) + tuple(rng["python"][2:]))
         elif self.hook is not None and hasattr(self.hook, "on_train_start"):

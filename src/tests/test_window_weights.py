@@ -147,3 +147,15 @@ def test_bad_arguments():
     for kw in ({"steer": {"eqtl": 1.0}}, {"steer": {}}, {"refresh_every": 0}, {"lo": 1.5}, {"fd_dtype": "x"}):
         with pytest.raises(ValueError):
             WindowAlignmentHook(**kw)
+
+
+def test_hook_without_class_weights(tmp_path, data_dir):
+    """meta_valid + the window hook with no region-class table (sample weights only)."""
+    hook = hook_spec(CLS, eta=0.5, refresh_every=100, direction_batches=1)
+    p = params_for(tmp_path, data_dir, table=ONES, hook=hook, epochs=1)
+    for k in ("bin_classes", "class_weights", "default_class"):
+        p["train"]["loss_weights"].pop(k)
+    out = run(tmp_path, data_dir, "noclass", p)
+    snap = pd.read_csv(out / "window_weights_e0.tsv.gz", sep="\t")
+    assert len(snap) == 4 and abs(snap.weight.mean() - 1) < 1e-6 and snap.weight.std() > 0
+    assert torch.load(out / "checkpoint.pth", map_location="cpu")["class_weights"][0] is None

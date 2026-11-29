@@ -260,7 +260,8 @@ def class_bin_counts(ds) -> np.ndarray:
 
 
 def split_of_rows(ds) -> np.ndarray:
-    """ "train", "valid", "test" (or "held_out" outside folds mode) per sequences.bed row."""
+    """ "train", "valid", "test" (or "held_out" outside folds mode) per sequences.bed row;
+    training windows left out by ``SeqDataset.restrict`` are "filtered"."""
     split = np.full(len(ds.seqs_bed), "held_out", dtype=object)
     labels = ds.seqs_bed["label"].to_numpy()
     if ds.fold is not None:
@@ -270,6 +271,8 @@ def split_of_rows(ds) -> np.ndarray:
         folds = compute_fold_splits(num_folds, ds.fold, ds.cross)
         split[labels == f"fold{folds['valid']}"] = "valid"
         split[labels == f"fold{folds['test']}"] = "test"
+    if getattr(ds, "unrestricted_seq_indexes", None) is not None:
+        split[ds.unrestricted_seq_indexes] = "filtered"  # training windows left out
     split[ds.seq_indexes] = "train"
     return split
 
@@ -337,8 +340,12 @@ def check_class_coverage(ds, counts_by_split: dict[str, np.ndarray]) -> list[str
         if w and c and not t
     ]
     if held_out:
+        where = "valid/test" + (
+            " or filtered-out training" if "filtered" in counts_by_split else ""
+        )
         print(
-            f"warning: classes with weight > 0 only in valid/test windows: {held_out}"
+            f"warning: classes with weight > 0 have no bins in the trained windows, "
+            f"only in {where} windows: {held_out}"
         )
     return held_out
 
@@ -353,7 +360,7 @@ def write_class_weights(
         suffix = "" if g is None else f"_{g}"
         table[f"weight_raw{suffix}"] = class_map.class_weights[:, gi]
         table[f"weight{suffix}"] = weights[:, gi]
-    for split in ("train", "valid", "test", "held_out"):
+    for split in ("train", "filtered", "valid", "test", "held_out"):
         if split in counts_by_split:
             table[f"{split}_bins"] = counts_by_split[split]
     pd.DataFrame(table).to_csv(path, sep="\t", index=False)
@@ -443,19 +450,32 @@ def project_weights(weights, bin_counts, lo: float, hi: float, iters: int = 60):
     return out
 
 
-def rows_in_bed(ds, bed, invert: bool = False) -> np.ndarray:
-    """Example indexes of ``ds`` whose sequences.bed row (chrom, start, end) is listed
-    in ``bed`` (or, with ``invert``, is not)."""
+def bed_keys(bed) -> set:
+    """The (chrom, start, end) rows of a BED file (extra columns ignored)."""
     table = pd.read_csv(bed, sep="\t", header=None, usecols=[0, 1, 2], comment="#")
-    keys = set(zip(table[0].astype(str), table[1].astype(int), table[2].astype(int)))
+    return set(zip(table[0].astype(str), table[1].astype(int), table[2].astype(int)))
+
+
+def rows_in_bed(ds, bed, invert: bool = False, return_unmatched: bool = False):
+    """Example indexes of ``ds`` whose sequences.bed row (chrom, start, end) is listed
+    in ``bed`` (or, with ``invert``, is not). With ``return_unmatched``, also the
+    distinct BED rows that match none of ``ds``'s examples (misnamed chromosomes,
+    wrong coordinates, other splits)."""
+    keys = bed_keys(bed)
     rows = ds.seqs_bed.iloc[ds.seq_indexes]
+    mine = {
+        (c, int(s), int(e)) for c, s, e in zip(rows["chrom"], rows["start"], rows["end"])
+    }
     hit = np.array(
         [
             (c, int(s), int(e)) in keys
             for c, s, e in zip(rows["chrom"], rows["start"], rows["end"])
         ]
     )
-    return np.flatnonzero(~hit if invert else hit)
+    idx = np.flatnonzero(~hit if invert else hit)
+    if return_unmatched:
+        return idx, sorted(keys - mine)
+    return idx
 
 
 def rows_on_chroms(ds, chroms, invert: bool = False) -> np.ndarray:

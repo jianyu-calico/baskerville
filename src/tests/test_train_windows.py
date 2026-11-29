@@ -143,5 +143,63 @@ def test_sample_weights_normalise_over_kept_windows(tmp_path, data_dir):
 def test_train_windows_errors(tmp_path, data_dir):
     empty = tmp_path / "none.bed"
     pd.DataFrame([("chr9", 0, 1)]).to_csv(empty, sep="\t", header=False, index=False)
-    with pytest.raises(ValueError, match="selects no training windows"):
+    with pytest.raises(ValueError, match="match no window"):
         run(tmp_path, data_dir, "empty", train_windows={"bed": str(empty)})
+    with pytest.raises(ValueError, match="selects no training windows"):
+        run(tmp_path, data_dir, "empty2", train_windows={"bed": str(empty), "strict": False})
+
+
+# -- follow-ups from the independent check (2026-11-29) --------------------------
+
+
+def test_unmatched_bed_rows_raise_unless_not_strict(tmp_path, data_dir, capsys):
+    rows = train_rows(data_dir)
+    # exclude_bed with misnamed chromosomes would exclude nothing
+    mis = rows.iloc[[1]][[0, 1, 2]].copy()
+    mis[0] = mis[0].str.removeprefix("chr")
+    mb = tmp_path / "mis.bed"
+    mis.to_csv(mb, sep="\t", header=False, index=False)
+    with pytest.raises(ValueError, match="match no window"):
+        run(tmp_path, data_dir, "mis", train_windows={"exclude_bed": str(mb)})
+    # a bed with one good row and one row of another split
+    bed = pd.read_csv(data_dir / "sequences.bed", sep="\t", header=None)
+    mixed = pd.concat([rows.iloc[[0, 2]], bed[bed[3] == "fold1"].iloc[[0]]])
+    kb = write_bed(mixed, tmp_path / "mixed.bed")
+    with pytest.raises(ValueError, match="1 rows of bed"):
+        run(tmp_path, data_dir, "mixed", train_windows={"bed": str(kb)})
+    out = run(tmp_path, data_dir, "lenient", train_windows={"bed": str(kb), "strict": False})
+    assert "match no window" in capsys.readouterr().out
+    assert len(pd.read_csv(out / "train_windows.bed", sep="\t", header=None)) == 2
+
+
+def test_resume_checks_the_window_subset(tmp_path, data_dir):
+    rows = train_rows(data_dir)
+    a = write_bed(rows.iloc[[0, 2, 3]], tmp_path / "a.bed")
+    b = write_bed(rows.iloc[[0, 1]], tmp_path / "b.bed")
+    full = run(tmp_path, data_dir, "full", train_windows={"bed": str(a)}, epochs=3)
+    run(tmp_path, data_dir, "res", train_windows={"bed": str(a)}, epochs=1)
+    with pytest.raises(ValueError, match="train_windows differ"):
+        run(tmp_path, data_dir, "res", train_windows={"bed": str(b)}, epochs=3)
+    with pytest.raises(ValueError, match="trained on all windows"):
+        run(tmp_path, data_dir, "allrun", epochs=1)
+        run(tmp_path, data_dir, "allrun", train_windows={"bed": str(a)}, epochs=3)
+    res = run(tmp_path, data_dir, "res", train_windows={"bed": str(a)}, epochs=3)
+    assert same(model_state(full), model_state(res))
+    ck = torch.load(res / "checkpoint.pth", map_location="cpu")
+    assert ck["train_windows_digest"][0] is not None
+
+
+def test_filtered_windows_are_labelled_in_class_counts(tmp_path, data_dir):
+    from tests.test_online_weights import ONES, params_for
+
+    rows = train_rows(data_dir)
+    keep = write_bed(rows.iloc[[0, 1]], tmp_path / "keep.bed")
+    p = params_for(tmp_path, data_dir, table=ONES, epochs=1, meta=False)
+    p["train"]["train_windows"] = {"bed": str(keep)}
+    pf = tmp_path / "f.json"
+    pf.write_text(json.dumps(p))
+    out = tmp_path / "f"
+    hound_train.main(["-o", str(out), "--fold", "0", str(pf), str(data_dir)])
+    cw = pd.read_csv(out / "class_weights_ds0.tsv", sep="\t")
+    assert "filtered_bins" in cw and cw.filtered_bins.sum() > 0
+    assert "held_out_bins" not in cw or cw.held_out_bins.sum() == 0

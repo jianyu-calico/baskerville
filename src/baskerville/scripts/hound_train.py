@@ -35,19 +35,34 @@ Train Hound model using given parameters and data.
 """
 
 
-def select_rows(ds, config) -> np.ndarray:
+def select_rows(ds, config, strict: bool = False, what: str = "selection") -> np.ndarray:
     """Example indexes of ``ds`` selected by ``config`` = {chroms: [...]} and/or
     {bed: path, exclude_bed: path} (rows matched by chrom start end in sequences.bed);
-    all of them for an empty config. Selections combine by intersection."""
+    all of them for an empty config. Selections combine by intersection.
+
+    BED rows that match none of ``ds``'s examples (misnamed chromosomes, wrong
+    coordinates, rows of another split) raise with ``strict`` and are reported
+    otherwise: an exclusion that silently excludes nothing would corrupt a subset
+    comparison."""
     keep = np.arange(len(ds))
     if config.get("chroms"):
         keep = np.intersect1d(keep, loss_weights.rows_on_chroms(ds, config["chroms"]))
-    if config.get("bed"):
-        keep = np.intersect1d(keep, loss_weights.rows_in_bed(ds, config["bed"]))
-    if config.get("exclude_bed"):
-        keep = np.intersect1d(
-            keep, loss_weights.rows_in_bed(ds, config["exclude_bed"], invert=True)
+    for key, invert in (("bed", False), ("exclude_bed", True)):
+        if not config.get(key):
+            continue
+        idx, unmatched = loss_weights.rows_in_bed(
+            ds, config[key], invert=invert, return_unmatched=True
         )
+        if unmatched:
+            msg = (
+                f"{what}: {len(unmatched)} rows of {key} {config[key]} match no window of "
+                f"this dataset, e.g. {unmatched[:3]}; check chromosome names, coordinates "
+                "(sequences.bed rows) and the split"
+            )
+            if strict:
+                raise ValueError(msg + ' (set "strict": false to allow)')
+            print(f"warning: {msg}")
+        keep = np.intersect1d(keep, idx)
     return keep
 
 
@@ -57,7 +72,7 @@ def early_stop_subset(valid, train_params):
     config = train_params.get("early_stop_valid") or {}
     if not config:
         return valid
-    keep = select_rows(valid, config)
+    keep = select_rows(valid, config, what="early_stop_valid")
     if len(keep) == 0:
         raise ValueError("early_stop_valid selects no validation windows")
     print(f"early stopping on {len(keep)} of {len(valid)} validation windows")
@@ -66,9 +81,14 @@ def early_stop_subset(valid, train_params):
 
 def restrict_train_windows(train_data, train_params, out_dir):
     """Train on a subset of windows: ``train_params["train_windows"]`` (see
-    ``select_rows``) restricts each training dataset in place, before the trainer sets
+    ``select_rows``; ``strict``, default true, raises on BED rows that match no
+    training window) restricts each training dataset in place, before the trainer sets
     up sample / class weights (which then normalise over the kept windows). Writes the
-    kept windows to ``out_dir/train_windows.bed``."""
+    kept windows to ``out_dir/train_windows.bed``; their digest is saved in the
+    checkpoint and checked on resume.
+
+    For subset sweeps, set ``deviation_loss.denominators`` in the config: estimated
+    denominators would come from each subset and differ between runs."""
     config = train_params.get("train_windows") or {}
     if not config:
         return
@@ -77,7 +97,9 @@ def restrict_train_windows(train_data, train_params, out_dir):
     ds = train_data[0]
     if ds.seq_indexes is None:
         raise ValueError("train_windows needs sequences.bed matching the zarr files")
-    keep = select_rows(ds, config)
+    keep = select_rows(
+        ds, config, strict=bool(config.get("strict", True)), what="train_windows"
+    )
     if len(keep) == 0:
         raise ValueError("train_windows selects no training windows")
     n = len(ds)

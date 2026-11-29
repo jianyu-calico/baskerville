@@ -770,10 +770,38 @@ class Trainer:
             "sample_weights": self.sample_weights,
             "step": self._step,
             "meta_position": getattr(self, "_meta_position", 0),
+            "train_windows_digest": self._train_windows_digests(),
         }
         if self.hook is not None and hasattr(self.hook, "state_dict"):
             state["hook_state"] = self.hook.state_dict()
         return state
+
+    def _train_windows_digests(self):
+        """Per training dataset, the digest of its kept windows when trained on a subset
+        (``SeqDataset.restrict``), else None."""
+        return [
+            ds.windows_digest()
+            if getattr(ds, "unrestricted_seq_indexes", None) is not None
+            else None
+            for ds in self.train_data
+        ]
+
+    def _check_train_windows(self, checkpoint):
+        """Refuse to resume on a different window subset than the checkpoint's."""
+        saved = checkpoint.get("train_windows_digest")
+        now = self._train_windows_digests()
+        if saved is None or all(d is None for d in saved):
+            if any(d is not None for d in now):
+                raise ValueError(
+                    "resuming a run that trained on all windows with train_windows set; "
+                    "use a new output directory"
+                )
+            return
+        if list(saved) != now:
+            raise ValueError(
+                f"train_windows differ from the checkpoint's (digests {saved} vs {now}); "
+                "use a new output directory for a different window subset"
+            )
 
     def _weights_state_file(self):
         return f"{self.out_dir}/loss_weights_state.pt"
@@ -1149,6 +1177,7 @@ class Trainer:
             valid_best = checkpoint["valid_best"]
             epoch_start = checkpoint["epoch"]
             unimproved = 0 if self.reset_unimproved else checkpoint["unimproved"]
+            self._check_train_windows(checkpoint)
 
         # restore online state (weights, hook, step, meta position) saved with the
         # checkpoint; older checkpoints fall back to loss_weights_state.pt

@@ -1,4 +1,5 @@
 import glob
+import hashlib
 import json
 import multiprocessing
 
@@ -222,6 +223,7 @@ class SeqDataset(Dataset):
         # zarr example of each dataset index; None = all examples in zarr order
         # (``restrict`` keeps a subset, e.g. a training-window subset)
         self.example_rows = None
+        self.unrestricted_seq_indexes = None  # seq_indexes before the first restrict
         if (class_map or unit_map) is not None and self.seq_indexes is None:
             raise ValueError(f"class maps need {seqs_bed_file} matching the zarr files")
         # sequences.bed rows are the target region (hound_data already removed crop_bp),
@@ -279,7 +281,22 @@ class SeqDataset(Dataset):
         )
         self.example_rows = current[keep]
         if self.seq_indexes is not None:
+            if self.unrestricted_seq_indexes is None:
+                self.unrestricted_seq_indexes = self.seq_indexes.copy()
             self.seq_indexes = self.seq_indexes[keep]
+
+    def windows_digest(self) -> str | None:
+        """sha256 (first 16 hex) of the examples' sequences.bed rows ("chrom:start-end",
+        in dataset order); None without sequences.bed. Checked on resume when training
+        on a window subset."""
+        if self.seq_indexes is None:
+            return None
+        rows = self.seqs_bed.iloc[self.seq_indexes]
+        text = "\n".join(
+            f"{c}:{int(a)}-{int(b)}"
+            for c, a, b in zip(rows["chrom"], rows["start"], rows["end"])
+        )
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
 
     def bin_labels(self, idx: int, class_map=None) -> np.ndarray:
         """Region-class id of each output bin of example ``idx`` (forward strand), from

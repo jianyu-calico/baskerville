@@ -159,22 +159,29 @@ class CompareEqtl:
         units = s.sample()
         w_total = sum(p.weight for u in units for p in u.pairs)
         total = 0
-        for u in units:
-            sc = s.unit_scores(u, s._predict(trainer, s._inputs(u, trainer.device), True))
-            sign = torch.tensor([math.copysign(1.0, p.afc) for p in u.pairs])
-            w = torch.tensor([p.weight for p in u.pairs])
-            total = total + (w * torch.nn.functional.softplus(-(sc / 0.37) * sign)).sum() / w_total
-        g_one = torch.autograd.grad(total, params, allow_unused=True)
+        with trainer.eval_mode():  # the reference backward also recomputes checkpointed blocks in eval mode
+            for u in units:
+                sc = s.unit_scores(u, s._predict(trainer, s._inputs(u, trainer.device), True))
+                sign = torch.tensor([math.copysign(1.0, p.afc) for p in u.pairs], dtype=sc.dtype)
+                w = torch.tensor([p.weight for p in u.pairs], dtype=sc.dtype)
+                total = total + (w * torch.nn.functional.softplus(-(sc / 0.37) * sign)).sum() / w_total
+            g_one = torch.autograd.grad(total, params, allow_unused=True)
         for p in params:
             p.grad = None
         CompareEqtl.result = (np.array(got), np.array(ref_scores), loss_acc, float(total), g_acc, g_one)
 
 
-def test_scores_match_reference_and_gradient_accumulates(tmp_path, data_dir):
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_scores_match_reference_and_gradient_accumulates(tmp_path, data_dir, checkpoint):
+    """With gradient-checkpointed blocks holding dropout and BatchNorm, the backward must recompute
+    them in eval mode too (a train-mode recompute would change the gradient)."""
     CompareEqtl.paths = steer_inputs(tmp_path, data_dir)
     CompareEqtl.result = None
     p = params_for(tmp_path, data_dir, table=ONES, hook=hook_spec(f"{__name__}:CompareEqtl"), epochs=1, dropout=0.3)
-    run(tmp_path, data_dir, "cmp", p)
+    if checkpoint:
+        p["model"]["trunk"][0].update({"dropout": 0.3, "grad_checkpoint": True})
+        p["model"]["trunk"][1]["grad_checkpoint"] = True
+    run(tmp_path, data_dir, f"cmp{int(checkpoint)}", p)
     got, ref, la, lo, ga, go = CompareEqtl.result
     assert np.allclose(got, ref, rtol=1e-4, atol=1e-6)
     assert math.isclose(la, lo, rel_tol=1e-5)
@@ -229,3 +236,21 @@ def test_sampler_cycles_through_units(tmp_path, data_dir):
     assert len(set(seen[:3])) == 3 and set(seen[:3]) == set(seen[3:])  # one pass covers every unit once
     with pytest.raises(ValueError, match="no scorable pairs"):
         steer(tmp_path, data_dir, chroms=("chr9",))
+
+
+def test_missing_steering_part_is_reported(tmp_path, data_dir, monkeypatch):
+    from baskerville import online_weights
+
+    orig = online_weights.WindowAlignmentHook.part_gradient
+
+    def part_gradient(self, trainer, part, step):
+        if part == "eqtl":
+            return None, 0.0, 0.0, []
+        return orig(self, trainer, part, step)
+
+    monkeypatch.setattr(online_weights.WindowAlignmentHook, "part_gradient", part_gradient)
+    with pytest.warns(UserWarning, match="gave no usable gradient"):
+        out = run(tmp_path, data_dir, "miss", params_for(tmp_path, data_dir, table=ONES, epochs=1,
+                                                          hook=eqtl_hook(tmp_path, data_dir, eta=0.1)))
+    log = pd.read_csv(out / "window_steer.tsv", sep="\t")
+    assert (log.missing_parts == "eqtl").all() and (log.usable_parts == "coverage").all()

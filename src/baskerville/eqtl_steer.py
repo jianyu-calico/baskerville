@@ -9,7 +9,7 @@ evaluation pipeline's eqtl_eval.py scores them, but with gradients:
 - Alleles: both are placed on the stored background (major-allele genome): the stored base must be REF or ALT; the
   stored sequence is that allele's input and the other allele is substituted. Rows whose stored base is neither are
   skipped and counted.
-- Readout: per track, the sum over the gene's merged-exon bins inside the central part of the prediction
+- Readout (summed and log-transformed in float64): per track, the sum over the gene's merged-exon bins inside the central part of the prediction
   untransformed like the scorer (``dataset.untransform_preds`` with unscale=False: undo soft clip, sqrt / exp75, not
   scale); the tissue's score is the mean over its tracks of log2(alt + 1) - log2(ref + 1).
 - Pair (variant, gene): s = mean of the tissue scores over the pair's tissues; aFC = mean over tissues; PIP = max over
@@ -303,8 +303,8 @@ class EqtlSoftSign:
             tissue_scores = []
             for ti in p.tissues:
                 tix = torch.as_tensor(ti, device=y.device)
-                sub = y.index_select(1, tix).index_select(2, bins)  # (2, t, b)
-                u = readout_untransform(sub, cs[tix], sq[tix], e75[tix]).sum(-1)  # (2, t)
+                sub = y.index_select(1, tix).index_select(2, bins).double()  # (2, t, b), float64
+                u = readout_untransform(sub, cs[tix].double(), sq[tix], e75[tix]).sum(-1)  # (2, t)
                 tissue_scores.append((torch.log2(u[1] + 1) - torch.log2(u[0] + 1)).mean())
             out.append(torch.stack(tissue_scores).mean())
         return torch.stack(out)
@@ -330,12 +330,14 @@ class EqtlSoftSign:
         w_total = float(sum(p.weight for u in units for p in u.pairs))
         total, s_all, afc_all, w_all = 0.0, [], [], []
         for u in units:
-            y = self._predict(trainer, self._inputs(u, trainer.device), True)
-            s = self.unit_scores(u, y)
-            sign = torch.tensor([math.copysign(1.0, p.afc) for p in u.pairs], device=s.device)
-            w = torch.tensor([p.weight for p in u.pairs], device=s.device)
-            loss = (w * torch.nn.functional.softplus(-self.k * (s / r) * sign)).sum() / w_total
-            loss.backward()
+            # forward and backward in eval mode, so checkpointed blocks recompute in eval mode
+            with trainer.eval_mode():
+                y = self._predict(trainer, self._inputs(u, trainer.device), True)
+                s = self.unit_scores(u, y)
+                sign = torch.tensor([math.copysign(1.0, p.afc) for p in u.pairs], device=s.device, dtype=s.dtype)
+                w = torch.tensor([p.weight for p in u.pairs], device=s.device, dtype=s.dtype)
+                loss = (w * torch.nn.functional.softplus(-self.k * (s / r) * sign)).sum() / w_total
+                loss.backward()
             total += float(loss.detach())
             s_all.append(s.detach().double().cpu())
             afc_all += [p.afc for p in u.pairs]

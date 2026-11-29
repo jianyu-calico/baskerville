@@ -40,10 +40,10 @@ def select_rows(ds, config, strict: bool = False, what: str = "selection") -> np
     {bed: path, exclude_bed: path} (rows matched by chrom start end in sequences.bed);
     all of them for an empty config. Selections combine by intersection.
 
-    BED rows that match none of ``ds``'s examples (misnamed chromosomes, wrong
-    coordinates, rows of another split) raise with ``strict`` and are reported
-    otherwise: an exclusion that silently excludes nothing would corrupt a subset
-    comparison."""
+    ``bed`` rows that match none of ``ds``'s examples (misnamed chromosomes, wrong
+    coordinates, rows of another split) and ``exclude_bed`` rows absent from
+    sequences.bed altogether raise with ``strict`` and are reported otherwise: an
+    exclusion that silently excludes nothing would corrupt a subset comparison."""
     keep = np.arange(len(ds))
     if config.get("chroms"):
         keep = np.intersect1d(keep, loss_weights.rows_on_chroms(ds, config["chroms"]))
@@ -53,6 +53,14 @@ def select_rows(ds, config, strict: bool = False, what: str = "selection") -> np
         idx, unmatched = loss_weights.rows_in_bed(
             ds, config[key], invert=invert, return_unmatched=True
         )
+        if invert and unmatched:
+            # excluding a window of another split is harmless: only rows that are in
+            # no split (not in sequences.bed at all) point to a naming / coordinate error
+            everywhere = set(
+                zip(ds.seqs_bed["chrom"].astype(str), ds.seqs_bed["start"].astype(int),
+                    ds.seqs_bed["end"].astype(int))
+            )
+            unmatched = [r for r in unmatched if r not in everywhere]
         if unmatched:
             msg = (
                 f"{what}: {len(unmatched)} rows of {key} {config[key]} match no window of "
@@ -83,9 +91,9 @@ def restrict_train_windows(train_data, train_params, out_dir):
     """Train on a subset of windows: ``train_params["train_windows"]`` (see
     ``select_rows``; ``strict``, default true, raises on BED rows that match no
     training window) restricts each training dataset in place, before the trainer sets
-    up sample / class weights (which then normalise over the kept windows). Writes the
-    kept windows to ``out_dir/train_windows.bed``; their digest is saved in the
-    checkpoint and checked on resume.
+    up sample / class weights (which then normalise over the kept windows). The trainer
+    writes the kept windows to ``out_dir/train_windows.bed`` after its resume check;
+    their digest is saved in the checkpoint and checked on resume.
 
     For subset sweeps, set ``deviation_loss.denominators`` in the config: estimated
     denominators would come from each subset and differ between runs."""
@@ -105,9 +113,6 @@ def restrict_train_windows(train_data, train_params, out_dir):
     n = len(ds)
     ds.restrict(keep)
     print(f"training on {len(keep)} of {n} training windows")
-    rows = ds.seqs_bed.iloc[ds.seq_indexes][["chrom", "start", "end"]]
-    os.makedirs(out_dir, exist_ok=True)
-    rows.to_csv(f"{out_dir}/train_windows.bed", sep="\t", header=False, index=False)
 
 
 def main(argv=None):

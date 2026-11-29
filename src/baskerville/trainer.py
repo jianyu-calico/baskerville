@@ -10,6 +10,7 @@ import time
 from tqdm import tqdm
 
 import numpy as np
+import random
 import pandas as pd
 import torch
 from torch.optim.lr_scheduler import LambdaLR, LinearLR, SequentialLR
@@ -628,13 +629,12 @@ class Trainer:
                 ).coverage
         return yh
 
-    def forward_eval(self, x, *, grad: bool = False, di: int = 0, dtype=torch.float32):
-        """Coverage predictions for one-hot inputs ``x`` (B, 4, L) with the model in
-        eval mode (running BatchNorm statistics, no dropout), in ``dtype`` (float32:
-        no autocast), optionally with gradients; train mode, BatchNorm buffers
-        (incl. CondBatchNorm, which updates outside autograd) and the global RNG are
-        left as they were. Used by steering objectives that score small sequence
-        effects (eqtl_steer)."""
+    @contextlib.contextmanager
+    def eval_mode(self):
+        """Within the block the model is in eval mode (running BatchNorm statistics, no
+        dropout), including the backward recomputation of gradient-checkpointed blocks
+        when the backward runs inside the block; on exit train mode, CondBatchNorm buffers
+        (which update outside autograd) and the global RNG are as they were. Nests."""
         from baskerville.condnorm import _CondNormBase  # noqa: PLC0415
 
         cond = [
@@ -642,28 +642,36 @@ class Trainer:
             for m in self.model.modules()
             if isinstance(m, _CondNormBase)
         ]
-        hi = di if self.model_heads is None else self.model_heads
         was_training = self.model.training
         devices = [torch.cuda.current_device()] if self.device == "cuda" else []
         try:
-            self.model.eval()
-            with (
-                torch.random.fork_rng(devices=devices),
-                torch.set_grad_enabled(grad),
-                torch.autocast(
-                    device_type=self.device, dtype=dtype, enabled=dtype != torch.float32
-                ),
-            ):
-                x = x.to(self.device)
-                x = x.float() if dtype == torch.float32 else x
-                yh = self.model(x, hi, di=self.model_di).coverage
+            with torch.random.fork_rng(devices=devices):
+                self.model.eval()
+                yield
         finally:
             self.model.train(was_training)
             with torch.no_grad():
                 for m, saved in cond:
                     for k, v in saved.items():
                         getattr(m, k).copy_(v)
-        return yh
+
+    def forward_eval(self, x, *, grad: bool = False, di: int = 0, dtype=torch.float32):
+        """Coverage predictions for one-hot inputs ``x`` (B, 4, L) in eval mode
+        (``eval_mode``), in ``dtype`` (float32: no autocast), optionally with gradients.
+        For a backward through gradient-checkpointed blocks, run forward and backward
+        inside ``with trainer.eval_mode():``. Used by steering objectives that score small
+        sequence effects (eqtl_steer)."""
+        hi = di if self.model_heads is None else self.model_heads
+        with (
+            self.eval_mode(),
+            torch.set_grad_enabled(grad),
+            torch.autocast(
+                device_type=self.device, dtype=dtype, enabled=dtype != torch.float32
+            ),
+        ):
+            x = x.to(self.device)
+            x = x.float() if dtype == torch.float32 else x
+            return self.model(x, hi, di=self.model_di).coverage
 
     def loss_from_pred(
         self,
@@ -808,6 +816,13 @@ class Trainer:
             "step": self._step,
             "meta_position": getattr(self, "_meta_position", 0),
             "train_windows_digest": self._train_windows_digests(),
+            # global RNG states, so dropout masks after a resume match an uninterrupted run
+            "rng_state": {
+                "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                "numpy": _numpy_rng_state(),
+                "python": random.getstate(),
+            },
         }
         if self.hook is not None and hasattr(self.hook, "state_dict"):
             state["hook_state"] = self.hook.state_dict()
@@ -820,14 +835,34 @@ class Trainer:
             ds.windows_digest()
             if getattr(ds, "unrestricted_seq_indexes", None) is not None
             else None
-            for ds in self.train_data
+            for ds in getattr(self, "train_data", None) or []
         ]
+
+    def _write_train_windows(self):
+        """out_dir/train_windows.bed: the kept windows of a subset run (written after
+        the resume check, so a rejected resume leaves the file matching its checkpoint)."""
+        for ds in getattr(self, "train_data", None) or []:
+            if getattr(ds, "unrestricted_seq_indexes", None) is None:
+                continue
+            rows = ds.seqs_bed.iloc[ds.seq_indexes][["chrom", "start", "end"]]
+            rows.to_csv(
+                f"{self.out_dir}/train_windows.bed", sep="\t", header=False, index=False
+            )
+            break  # train_windows supports a single training dataset
 
     def _check_train_windows(self, checkpoint):
         """Refuse to resume on a different window subset than the checkpoint's."""
-        saved = checkpoint.get("train_windows_digest")
         now = self._train_windows_digests()
-        if saved is None or all(d is None for d in saved):
+        if "train_windows_digest" not in checkpoint:
+            if any(d is not None for d in now):
+                # written before digests were saved: nothing to compare with
+                print(
+                    "warning: checkpoint has no train_windows digest (older fork); "
+                    "can't check that the window subset is unchanged"
+                )
+            return
+        saved = checkpoint["train_windows_digest"]
+        if all(d is None for d in saved):
             if any(d is not None for d in now):
                 raise ValueError(
                     "resuming a run that trained on all windows with train_windows set; "
@@ -1031,6 +1066,7 @@ class Trainer:
         self._setup_optimization()
         self._init_metrics()
         epoch_start, valid_best, unimproved = self._load_checkpoint()
+        self._write_train_windows()
         self.loss_nan = False
 
         log_out = open(f"{self.out_dir}/log.txt", "a")
@@ -1233,6 +1269,13 @@ class Trainer:
             self._meta_iter = None
             if "hook_state" in state and hasattr(self.hook, "load_state_dict"):
                 self.hook.load_state_dict(state["hook_state"])
+            rng = state.get("rng_state")
+            if rng is not None:
+                torch.set_rng_state(rng["torch"].cpu())
+                if rng.get("cuda") is not None and torch.cuda.is_available():
+                    torch.cuda.set_rng_state_all([t.cpu() for t in rng["cuda"]])
+                _set_numpy_rng_state(rng["numpy"])
+                random.setstate(tuple(rng["python"][:1]) + (tuple(rng["python"][1]),) + tuple(rng["python"][2:]))
         elif self.hook is not None and hasattr(self.hook, "on_train_start"):
             self.hook.on_train_start(self)
         # drop log rows written after the checkpoint (a preempted epoch reruns; with
@@ -2072,6 +2115,30 @@ def parse_loss(
         raise ValueError(f"Loss function {loss_label} not recognized")
 
     return loss_fn
+
+
+def _numpy_rng_state():
+    """numpy's global RNG state as tensors / scalars (loadable with weights_only)."""
+    name, keys, pos, has_gauss, cached = np.random.get_state()
+    return {
+        "name": name,
+        "keys": torch.from_numpy(keys.astype(np.int64)),
+        "pos": int(pos),
+        "has_gauss": int(has_gauss),
+        "cached": float(cached),
+    }
+
+
+def _set_numpy_rng_state(state):
+    np.random.set_state(
+        (
+            state["name"],
+            state["keys"].numpy().astype(np.uint32),
+            state["pos"],
+            state["has_gauss"],
+            state["cached"],
+        )
+    )
 
 
 def parse_target_weights(targets_df, rules):

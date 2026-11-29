@@ -203,3 +203,28 @@ def test_filtered_windows_are_labelled_in_class_counts(tmp_path, data_dir):
     cw = pd.read_csv(out / "class_weights_ds0.tsv", sep="\t")
     assert "filtered_bins" in cw and cw.filtered_bins.sum() > 0
     assert "held_out_bins" not in cw or cw.held_out_bins.sum() == 0
+
+
+def test_exclude_bed_rows_of_other_splits_are_fine_in_strict_mode(tmp_path, data_dir):
+    bed = pd.read_csv(data_dir / "sequences.bed", sep="\t", header=None)
+    rows = train_rows(data_dir)
+    ex = write_bed(pd.concat([rows.iloc[[1]], bed[bed[3] == "fold1"].iloc[[0]]]), tmp_path / "ex.bed")
+    out = run(tmp_path, data_dir, "ex_other", train_windows={"exclude_bed": str(ex)})
+    assert len(pd.read_csv(out / "train_windows.bed", sep="\t", header=None)) == 3
+
+
+def test_rejected_resume_keeps_train_windows_bed_and_old_checkpoints_resume(tmp_path, data_dir, capsys):
+    rows = train_rows(data_dir)
+    a = write_bed(rows.iloc[[0, 2, 3]], tmp_path / "a.bed")
+    b = write_bed(rows.iloc[[0, 1]], tmp_path / "b.bed")
+    out = run(tmp_path, data_dir, "res", train_windows={"bed": str(a)}, epochs=1)
+    before = (out / "train_windows.bed").read_text()
+    with pytest.raises(ValueError, match="train_windows differ"):
+        run(tmp_path, data_dir, "res", train_windows={"bed": str(b)}, epochs=3)
+    assert (out / "train_windows.bed").read_text() == before
+    # a checkpoint written before digests were saved: resume with a warning
+    ck = torch.load(out / "checkpoint.pth", map_location="cpu", weights_only=False)
+    del ck["train_windows_digest"]
+    torch.save(ck, out / "checkpoint.pth")
+    run(tmp_path, data_dir, "res", train_windows={"bed": str(a)}, epochs=2)
+    assert "no train_windows digest" in capsys.readouterr().out

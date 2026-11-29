@@ -104,16 +104,15 @@ def test_class_sample_weights_and_online_hook_match_reduced(tmp_path, data_dir, 
     kept_mean = np.mean([allw[i] for i in keep_pos])
     assert abs(float(cs["sample_weights"][0][int(np.flatnonzero((full_bed[1] == rows.iloc[keep_pos[0]][1]))[0])]) - allw[keep_pos[0]] / kept_mean) < 1e-6
     # validation / early-stop metrics identical too
-    ms = pd.read_csv(sub / "metrics.tsv", sep="\t") if (sub / "metrics.tsv").exists() else None
-    if ms is not None:
-        mr = pd.read_csv(ref / "metrics.tsv", sep="\t")
-        pd.testing.assert_frame_equal(ms.drop(columns=[c for c in ms if "time" in c]), mr.drop(columns=[c for c in mr if "time" in c]))
+    ms = pd.read_csv(sub / "metrics.tsv", sep="\t")
+    mr = pd.read_csv(ref / "metrics.tsv", sep="\t")
+    pd.testing.assert_frame_equal(ms.drop(columns=[c for c in ms if "time" in c]), mr.drop(columns=[c for c in mr if "time" in c]))
     cws = pd.read_csv(sub / "class_weights_ds0.tsv", sep="\t")
     cwr = pd.read_csv(ref / "class_weights_ds0.tsv", sep="\t")
-    print(cws.to_string()); print(cwr.to_string())
+    pd.testing.assert_frame_equal(cws.drop(columns=[c for c in cws if c.startswith("filtered")]), cwr)
 
 
-def test_edge_cases_bed(tmp_path, data_dir):
+def test_edge_cases_bed(tmp_path, data_dir, capsys):
     ds = SeqDataset(str(data_dir), "train", fold=0)
     rows = ds.seqs_bed.iloc[ds.seq_indexes]
     # duplicates + extra columns + a valid-fold row + an unknown row
@@ -124,13 +123,17 @@ def test_edge_cases_bed(tmp_path, data_dir):
     bed = tmp_path / "dup.bed"
     t.to_csv(bed, sep="\t", header=False, index=False)
     keep = hound_train.select_rows(ds, {"bed": str(bed)})
-    assert keep.tolist() == [0, 2]  # dups collapse; valid/unknown rows silently ignored
-    # chrom-name mismatch in exclude_bed: silently excludes nothing
+    # direct select_rows (strict=False): dups collapse; rows matching no training window are
+    # ignored with a warning (train_windows itself is strict by default and raises)
+    assert keep.tolist() == [0, 2]
+    assert "2 rows of bed" in capsys.readouterr().out
+    # chrom-name mismatch in exclude_bed: excludes nothing, with a warning (strict mode raises)
     mis = rows.iloc[[1]][["chrom", "start", "end"]].copy()
     mis["chrom"] = mis["chrom"].str.removeprefix("chr")
     mb = tmp_path / "mis.bed"
     mis.to_csv(mb, sep="\t", header=False, index=False)
     assert hound_train.select_rows(ds, {"exclude_bed": str(mb)}).tolist() == [0, 1, 2, 3]
+    assert "match no window" in capsys.readouterr().out
     # intersection of chroms and bed
     assert hound_train.select_rows(ds, {"bed": str(bed), "chroms": ["chr2"]}).tolist() == [
         i for i in [0, 2] if rows.iloc[i].chrom == "chr2"]

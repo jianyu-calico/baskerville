@@ -35,28 +35,57 @@ Train Hound model using given parameters and data.
 """
 
 
+def select_rows(ds, config) -> np.ndarray:
+    """Example indexes of ``ds`` selected by ``config`` = {chroms: [...]} and/or
+    {bed: path, exclude_bed: path} (rows matched by chrom start end in sequences.bed);
+    all of them for an empty config. Selections combine by intersection."""
+    keep = np.arange(len(ds))
+    if config.get("chroms"):
+        keep = np.intersect1d(keep, loss_weights.rows_on_chroms(ds, config["chroms"]))
+    if config.get("bed"):
+        keep = np.intersect1d(keep, loss_weights.rows_in_bed(ds, config["bed"]))
+    if config.get("exclude_bed"):
+        keep = np.intersect1d(
+            keep, loss_weights.rows_in_bed(ds, config["exclude_bed"], invert=True)
+        )
+    return keep
+
+
 def early_stop_subset(valid, train_params):
     """The validation set used for early stopping: all of it, or the windows selected
-    by ``train_params["early_stop_valid"]`` = {chroms: [...]} and/or {bed: path,
-    exclude_bed: path} (rows matched by chrom start end in sequences.bed)."""
+    by ``train_params["early_stop_valid"]`` (see ``select_rows``)."""
     config = train_params.get("early_stop_valid") or {}
     if not config:
         return valid
-    keep = np.arange(len(valid))
-    if config.get("chroms"):
-        keep = np.intersect1d(
-            keep, loss_weights.rows_on_chroms(valid, config["chroms"])
-        )
-    if config.get("bed"):
-        keep = np.intersect1d(keep, loss_weights.rows_in_bed(valid, config["bed"]))
-    if config.get("exclude_bed"):
-        keep = np.intersect1d(
-            keep, loss_weights.rows_in_bed(valid, config["exclude_bed"], invert=True)
-        )
+    keep = select_rows(valid, config)
     if len(keep) == 0:
         raise ValueError("early_stop_valid selects no validation windows")
     print(f"early stopping on {len(keep)} of {len(valid)} validation windows")
     return torch.utils.data.Subset(valid, keep.tolist())
+
+
+def restrict_train_windows(train_data, train_params, out_dir):
+    """Train on a subset of windows: ``train_params["train_windows"]`` (see
+    ``select_rows``) restricts each training dataset in place, before the trainer sets
+    up sample / class weights (which then normalise over the kept windows). Writes the
+    kept windows to ``out_dir/train_windows.bed``."""
+    config = train_params.get("train_windows") or {}
+    if not config:
+        return
+    if len(train_data) != 1:
+        raise ValueError("train_windows supports a single data directory")
+    ds = train_data[0]
+    if ds.seq_indexes is None:
+        raise ValueError("train_windows needs sequences.bed matching the zarr files")
+    keep = select_rows(ds, config)
+    if len(keep) == 0:
+        raise ValueError("train_windows selects no training windows")
+    n = len(ds)
+    ds.restrict(keep)
+    print(f"training on {len(keep)} of {n} training windows")
+    rows = ds.seqs_bed.iloc[ds.seq_indexes][["chrom", "start", "end"]]
+    os.makedirs(out_dir, exist_ok=True)
+    rows.to_csv(f"{out_dir}/train_windows.bed", sep="\t", header=False, index=False)
 
 
 def main(argv=None):
@@ -206,6 +235,9 @@ def main(argv=None):
                 cross=args.cross,
             )
             eval_data.append(early_stop_subset(valid, params["train"]))
+
+    # optional training-window subset (Datamodels / Shapley fine-tunes)
+    restrict_train_windows(train_data, params["train"], args.out_dir)
 
     ################################################################
 

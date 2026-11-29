@@ -219,6 +219,9 @@ class SeqDataset(Dataset):
                 self.seqs_bed, self.zarr_files, zarr_seqs
             )
         self.unit_map = unit_map
+        # zarr example of each dataset index; None = all examples in zarr order
+        # (``restrict`` keeps a subset, e.g. a training-window subset)
+        self.example_rows = None
         if (class_map or unit_map) is not None and self.seq_indexes is None:
             raise ValueError(f"class maps need {seqs_bed_file} matching the zarr files")
         # sequences.bed rows are the target region (hound_data already removed crop_bp),
@@ -250,7 +253,33 @@ class SeqDataset(Dataset):
         self.zarr_data = [zarr.open(zf, mode="r") for zf in self.zarr_files]
 
     def __len__(self):
+        if self.example_rows is not None:
+            return len(self.example_rows)
         return self.zarr_cumseqs[-1]
+
+    def restrict(self, keep) -> None:
+        """Keep only the examples ``keep`` (indexes into the current examples).
+
+        Dataset indexes are renumbered 0..len(keep)-1 in the given order, and
+        ``seq_indexes`` follows, so per-window lookups (sequences.bed rows, region
+        classes, sample weights, ``rows_in_bed``) stay consistent. Used to train on a
+        subset of windows (``train.train_windows`` in hound_train).
+        """
+        keep = np.asarray(keep, dtype=np.int64)
+        if keep.ndim != 1 or len(keep) == 0:
+            raise ValueError("restrict needs a non-empty 1-D index array")
+        if len(np.unique(keep)) != len(keep):
+            raise ValueError("restrict indexes must be unique")
+        if keep.min() < 0 or keep.max() >= len(self):
+            raise ValueError("restrict indexes out of range")
+        current = (
+            self.example_rows
+            if self.example_rows is not None
+            else np.arange(self.zarr_cumseqs[-1])
+        )
+        self.example_rows = current[keep]
+        if self.seq_indexes is not None:
+            self.seq_indexes = self.seq_indexes[keep]
 
     def bin_labels(self, idx: int, class_map=None) -> np.ndarray:
         """Region-class id of each output bin of example ``idx`` (forward strand), from
@@ -273,9 +302,10 @@ class SeqDataset(Dataset):
         if isinstance(idx, tuple):
             idx, *aug = idx
 
-        # determine zarr indexes
-        zi = np.searchsorted(self.zarr_cumseqs[1:], idx, side="right")
-        si = idx - self.zarr_cumseqs[zi]
+        # determine zarr indexes (``idx`` stays the dataset index for per-window lookups)
+        zidx = int(self.example_rows[idx]) if self.example_rows is not None else idx
+        zi = np.searchsorted(self.zarr_cumseqs[1:], zidx, side="right")
+        si = zidx - self.zarr_cumseqs[zi]
 
         # read example
         seq_indexes = self.zarr_data[zi]["sequence"][si]

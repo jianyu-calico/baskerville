@@ -628,6 +628,43 @@ class Trainer:
                 ).coverage
         return yh
 
+    def forward_eval(self, x, *, grad: bool = False, di: int = 0, dtype=torch.float32):
+        """Coverage predictions for one-hot inputs ``x`` (B, 4, L) with the model in
+        eval mode (running BatchNorm statistics, no dropout), in ``dtype`` (float32:
+        no autocast), optionally with gradients; train mode, BatchNorm buffers
+        (incl. CondBatchNorm, which updates outside autograd) and the global RNG are
+        left as they were. Used by steering objectives that score small sequence
+        effects (eqtl_steer)."""
+        from baskerville.condnorm import _CondNormBase  # noqa: PLC0415
+
+        cond = [
+            (m, {k: v.clone() for k, v in m.named_buffers(recurse=False) if v is not None})
+            for m in self.model.modules()
+            if isinstance(m, _CondNormBase)
+        ]
+        hi = di if self.model_heads is None else self.model_heads
+        was_training = self.model.training
+        devices = [torch.cuda.current_device()] if self.device == "cuda" else []
+        try:
+            self.model.eval()
+            with (
+                torch.random.fork_rng(devices=devices),
+                torch.set_grad_enabled(grad),
+                torch.autocast(
+                    device_type=self.device, dtype=dtype, enabled=dtype != torch.float32
+                ),
+            ):
+                x = x.to(self.device)
+                x = x.float() if dtype == torch.float32 else x
+                yh = self.model(x, hi, di=self.model_di).coverage
+        finally:
+            self.model.train(was_training)
+            with torch.no_grad():
+                for m, saved in cond:
+                    for k, v in saved.items():
+                        getattr(m, k).copy_(v)
+        return yh
+
     def loss_from_pred(
         self,
         y_pred,

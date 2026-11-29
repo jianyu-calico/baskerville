@@ -354,7 +354,8 @@ class WindowAlignmentHook:
        ``refresh_every`` steps, for each steering part p in ``steer`` (currently
        "coverage": the trainer's ``val_objective`` on meta-validation batches, i.e.
        L_pmn + meta_valid.dev_lambda * L_dev), g_p = grad_theta of the part averaged
-       over ``direction_batches`` meta batches, u_p = g_p / |g_p|; the direction is
+       over ``direction_batches`` meta batches; "eqtl": the chr10 eQTL soft-sign loss
+       of eqtl_steer.EqtlSoftSign, built from ``eqtl`` = its arguments), u_p = g_p / |g_p|; the direction is
        sum_p steer[p] * u_p, normalized to unit length. Refreshing at epoch starts
        keeps a resumed run (checkpoints are written at epoch ends) identical to an
        uninterrupted one.
@@ -380,7 +381,7 @@ class WindowAlignmentHook:
     "baskerville.online_weights:WindowAlignmentHook", "args": {...}}}``.
     """
 
-    PARTS = ("coverage",)
+    PARTS = ("coverage", "eqtl")
 
     def __init__(
         self,
@@ -401,8 +402,11 @@ class WindowAlignmentHook:
         ema: float = 0.9,
         seed: int = 0,
         di: int = 0,
+        eqtl: dict | None = None,
     ):
         steer = {"coverage": 1.0} if steer is None else dict(steer)
+        if steer.get("eqtl", 0) > 0 and not eqtl:
+            raise ValueError('steer part "eqtl" needs eqtl = {variants, genes_bed, ...}')
         unknown = set(steer) - set(self.PARTS)
         if unknown:
             raise ValueError(f"steer parts {sorted(unknown)} not supported (have {self.PARTS})")
@@ -422,6 +426,7 @@ class WindowAlignmentHook:
         self.check, self.check_tol, self.check_action = check, check_tol, check_action
         self.warmup_steps, self.lo, self.hi, self.ema = warmup_steps, lo, hi, ema
         self.seed, self.di = seed, di
+        self.eqtl_config, self.eqtl, self._eqtl_state = (eqtl or None), None, None
         self.scale = None  # EMA of rms(a)
         self.updates = self.skipped = self.refreshes = 0
         # not saved: recomputed at the first step after a (re)start (an epoch start)
@@ -433,17 +438,42 @@ class WindowAlignmentHook:
     # -- state ---------------------------------------------------------------------
 
     def state_dict(self):
-        return {
+        state = {
             "scale": self.scale,
             "updates": self.updates,
             "skipped": self.skipped,
             "refreshes": self.refreshes,
         }
+        if self.eqtl is not None:
+            state["eqtl"] = self.eqtl.state_dict()
+        elif self._eqtl_state is not None:
+            state["eqtl"] = self._eqtl_state
+        return state
 
     def load_state_dict(self, state):
         self.scale, self.updates = state["scale"], state["updates"]
         self.skipped, self.refreshes = state.get("skipped", 0), state.get("refreshes", 0)
+        self._eqtl_state = state.get("eqtl")
+        if self.eqtl is not None and self._eqtl_state is not None:
+            self.eqtl.load_state_dict(self._eqtl_state)
         self.direction = None
+
+    def _eqtl(self, trainer):
+        """The eQTL soft-sign objective, built on first use from ``eqtl`` (eqtl_steer.EqtlSoftSign
+        arguments; windows from the trainer's meta-validation dataset)."""
+        if self.eqtl is None:
+            from baskerville.eqtl_steer import EqtlSoftSign  # noqa: PLC0415
+
+            if getattr(trainer, "meta_data", None) is None:
+                raise ValueError("eQTL steering needs loss_weights.meta_valid (the valid-split dataset)")
+            cfg = dict(self.eqtl_config)
+            cfg.setdefault("seed", self.seed)
+            self.eqtl = EqtlSoftSign(trainer.meta_data, **cfg)
+            if self._eqtl_state is not None:
+                self.eqtl.load_state_dict(self._eqtl_state)
+            print(f"eQTL steering: {self.eqtl.counts}")
+            trainer.log_hook_update({"step": trainer._step, **self.eqtl.counts}, "window_eqtl_pairs.tsv")
+        return self.eqtl
 
     def on_train_start(self, trainer):
         self._weights(trainer)
@@ -492,9 +522,24 @@ class WindowAlignmentHook:
         return self.eps_rel * theta_norm(trainer)
 
     def part_gradient(self, trainer, part, step):
-        """(unit gradient, |gradient|, mean loss, meta batches) of one steering part,
-        averaged over ``direction_batches`` meta batches."""
+        """(unit gradient, |gradient|, mean loss, meta batches) of one steering part:
+        coverage averaged over ``direction_batches`` meta batches; eqtl over the
+        objective's sampled pairs (eqtl_steer.EqtlSoftSign.backward)."""
         params = trainer.trainable_params()
+        if part == "eqtl":
+            for p in params:
+                p.grad = None
+            loss, _ = self._eqtl(trainer).backward(trainer)
+            grads = [
+                torch.zeros_like(p, dtype=torch.float32) if p.grad is None else p.grad.detach().float().clone()
+                for p in params
+            ]
+            for p in params:
+                p.grad = None
+            norm = float(torch.sqrt(sum((g * g).sum() for g in grads)))
+            if not (math.isfinite(norm) and norm > 0):
+                return None, norm, loss, []
+            return [g / norm for g in grads], norm, loss, []
         total = [torch.zeros_like(p, dtype=torch.float32) for p in params]
         losses, metas = [], []
         for k in range(self.direction_batches):
@@ -551,6 +596,8 @@ class WindowAlignmentHook:
             ratio = self.fd_check(trainer, metas["coverage"][0], direction, step)
         row["fd_check_ratio"] = ratio
         row["usable_parts"] = ",".join(usable)
+        if self.eqtl is not None and "eqtl" in self.steer:
+            row.update(self.eqtl.stats)
         row["seconds"] = round(time.time() - t0, 4)
         trainer.log_hook_update(row, "window_steer.tsv")
 

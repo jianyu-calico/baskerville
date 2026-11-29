@@ -629,11 +629,19 @@ class Trainer:
         return yh
 
     def loss_from_pred(
-        self, y_pred, batch, class_weights=None, di: int = 0, dtype=None
+        self,
+        y_pred,
+        batch,
+        class_weights=None,
+        di: int = 0,
+        dtype=None,
+        sample_weights=None,
     ):
         """The training loss for ``y_pred`` (same normalizers, target, position, bin
         and sample weights, plus lambda * L_dev when on), with bin weights looked up
-        from ``class_weights`` (default: the current table), which may require grad."""
+        from ``class_weights`` (default: the current table) and per-window weights from
+        ``sample_weights`` (default: the current vector, indexed by ``seq_index``);
+        either may require grad."""
         batch = self.to_device(batch)
         y = batch.coverage_targets.float()
         bin_w = sample_w = None
@@ -642,8 +650,9 @@ class Trainer:
             labels = batch.bin_labels.long()
             tg = self.track_groups[di]
             bin_w = cw[labels, 0] if tg is None else cw[:, tg][labels].permute(0, 2, 1)
-        if self.sample_weights[di] is not None:
-            sample_w = self.sample_weights[di][batch.seq_index]
+        sw = self.sample_weights[di] if sample_weights is None else sample_weights
+        if sw is not None:
+            sample_w = sw[batch.seq_index]
         dtype = self.mix_dtype if dtype is None else dtype
         with torch.autocast(
             device_type=self.device, dtype=dtype, enabled=dtype != torch.float32
@@ -1164,6 +1173,8 @@ class Trainer:
         # no checkpoint, rows from a preempted first epoch go)
         self._truncate_log("online_weights.tsv", "step", self._step)
         self._truncate_log("fd_scan.tsv", "step", self._step)
+        self._truncate_log("window_weights.tsv", "step", self._step)
+        self._truncate_log("window_steer.tsv", "step", self._step)
         self._truncate_log("meta_valid.tsv", "epoch", epoch_start)
         self._truncate_log("deviation_loss.tsv", "epoch", epoch_start)
         return epoch_start, valid_best, unimproved

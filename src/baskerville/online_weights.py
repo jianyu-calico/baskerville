@@ -39,6 +39,7 @@ import math
 import time
 import warnings
 
+import numpy as np
 import torch
 
 from baskerville import loss_weights
@@ -342,3 +343,347 @@ class GradientAlignmentHook:
                 }
             )
         trainer.log_hook_update(row)
+
+
+class WindowAlignmentHook:
+    """Online per-window (sample) weights by alignment with a cached steering direction.
+
+    Every training step on dataset ``di`` (from ``warmup_steps``, every ``every`` steps):
+
+    1. Direction (cached): at the first step of each epoch and then every
+       ``refresh_every`` steps, for each steering part p in ``steer`` (currently
+       "coverage": the trainer's ``val_objective`` on meta-validation batches, i.e.
+       L_pmn + meta_valid.dev_lambda * L_dev), g_p = grad_theta of the part averaged
+       over ``direction_batches`` meta batches, u_p = g_p / |g_p|; the direction is
+       sum_p steer[p] * u_p, normalized to unit length. Refreshing at epoch starts
+       keeps a resumed run (checkpoints are written at epoch ends) identical to an
+       uninterrupted one.
+    2. Two no-grad forwards of the training batch at theta +- eps * direction, same
+       dropout masks, in ``fd_dtype`` ("auto": float32 under bf16/fp16 autocast).
+    3. a_i = d/dw_i of (L_train(theta + eps d) - L_train(theta - eps d)) / (2 eps) for
+       each window i in the batch (w = the per-window weight vector, indexed by
+       ``seq_index``): how much raising the window's weight aligns the training step
+       with the steering direction (Ren et al. 2018, first order).
+    4. w_i <- w_i * exp(eta * a_i / EMA(rms(a))) for the batch windows, then the whole
+       vector is projected onto {lo <= w <= hi, mean 1 over the training windows}
+       (``loss_weights.project_weights``) and written in place into
+       ``trainer.sample_weights[di]`` (created as ones if the run has no sample
+       weights), so it is saved and restored with the checkpoint.
+
+    Logs (out_dir): ``window_weights.tsv`` one row per update (alignment and weight
+    statistics); ``window_steer.tsv`` one row per direction refresh (per part: loss,
+    gradient norm; cosine between parts; the FD check of the direction); and
+    ``window_weights_e<epoch>.tsv.gz`` (chrom, start, end, weight of every training
+    window) at each epoch end. eta = 0 leaves the weights and training unchanged.
+
+    Use: ``params["train"]["loss_weights"] = {"meta_valid": {...}, "hook": {"class":
+    "baskerville.online_weights:WindowAlignmentHook", "args": {...}}}``.
+    """
+
+    PARTS = ("coverage",)
+
+    def __init__(
+        self,
+        eta: float = 0.05,
+        every: int = 1,
+        refresh_every: int = 100,
+        direction_batches: int = 4,
+        steer: dict | None = None,
+        eps: float = 1e-3,
+        eps_rel: float | None = None,
+        fd_dtype: str = "auto",
+        check: bool = True,
+        check_tol: float = 0.2,
+        check_action: str = "warn",
+        warmup_steps: int = 0,
+        lo: float = 0.2,
+        hi: float = 5.0,
+        ema: float = 0.9,
+        seed: int = 0,
+        di: int = 0,
+    ):
+        steer = {"coverage": 1.0} if steer is None else dict(steer)
+        unknown = set(steer) - set(self.PARTS)
+        if unknown:
+            raise ValueError(f"steer parts {sorted(unknown)} not supported (have {self.PARTS})")
+        if not steer or any(v < 0 for v in steer.values()) or sum(steer.values()) <= 0:
+            raise ValueError("steer needs non-negative part weights with a positive sum")
+        if fd_dtype != "auto" and fd_dtype not in DTYPES:
+            raise ValueError(f"fd_dtype must be 'auto' or one of {list(DTYPES)}")
+        if check_action not in ("warn", "abort"):
+            raise ValueError("check_action must be 'warn' or 'abort'")
+        if refresh_every < 1 or direction_batches < 1 or every < 1:
+            raise ValueError("every, refresh_every and direction_batches must be >= 1")
+        if not lo <= 1.0 <= hi:
+            raise ValueError("WindowAlignmentHook needs lo <= 1 <= hi")
+        self.eta, self.every, self.refresh_every = eta, every, refresh_every
+        self.direction_batches, self.steer = direction_batches, steer
+        self.eps, self.eps_rel, self.fd_dtype = eps, eps_rel, fd_dtype
+        self.check, self.check_tol, self.check_action = check, check_tol, check_action
+        self.warmup_steps, self.lo, self.hi, self.ema = warmup_steps, lo, hi, ema
+        self.seed, self.di = seed, di
+        self.scale = None  # EMA of rms(a)
+        self.updates = self.skipped = self.refreshes = 0
+        # not saved: recomputed at the first step after a (re)start (an epoch start)
+        self.direction = None
+        self._direction_step = None
+        self._epoch_of_direction = None
+        self._train_mask = None
+
+    # -- state ---------------------------------------------------------------------
+
+    def state_dict(self):
+        return {
+            "scale": self.scale,
+            "updates": self.updates,
+            "skipped": self.skipped,
+            "refreshes": self.refreshes,
+        }
+
+    def load_state_dict(self, state):
+        self.scale, self.updates = state["scale"], state["updates"]
+        self.skipped, self.refreshes = state.get("skipped", 0), state.get("refreshes", 0)
+        self.direction = None
+
+    def on_train_start(self, trainer):
+        self._weights(trainer)
+
+    # -- helpers -------------------------------------------------------------------
+
+    def _weights(self, trainer):
+        """The per-window weight vector (created as ones over sequences.bed rows)."""
+        di = self.di
+        if trainer.sample_weights[di] is None:
+            ds = trainer.train_data[di]
+            if ds.seq_indexes is None:
+                raise ValueError("WindowAlignmentHook needs sequences.bed (seq_index)")
+            trainer.sample_weights[di] = torch.ones(
+                len(ds.seqs_bed), dtype=torch.float32, device=trainer.device
+            )
+        return trainer.sample_weights[di]
+
+    def _mask(self, trainer):
+        """1 on training windows (the projection's mean-1 rows), 0 elsewhere."""
+        if self._train_mask is None:
+            ds = trainer.train_data[self.di]
+            m = np.zeros(len(ds.seqs_bed))
+            m[ds.seq_indexes] = 1.0
+            self._train_mask = m
+        return self._train_mask
+
+    def resolved_fd_dtype(self, trainer):
+        if self.fd_dtype != "auto":
+            return DTYPES[self.fd_dtype]
+        return (
+            torch.float32
+            if trainer.mix_dtype in (torch.bfloat16, torch.float16)
+            else trainer.mix_dtype
+        )
+
+    def val_seed(self, step, k=0):
+        return self.seed * 1_000_003 + step * 64 + k
+
+    def fd_seed(self, step):
+        return self.seed * 1_000_003 + step * 64 + 63
+
+    def step_size(self, trainer):
+        if self.eps_rel is None:
+            return self.eps
+        return self.eps_rel * theta_norm(trainer)
+
+    def part_gradient(self, trainer, part, step):
+        """(unit gradient, |gradient|, mean loss, meta batches) of one steering part,
+        averaged over ``direction_batches`` meta batches."""
+        params = trainer.trainable_params()
+        total = [torch.zeros_like(p, dtype=torch.float32) for p in params]
+        losses, metas = [], []
+        for k in range(self.direction_batches):
+            meta = trainer.next_meta_batch()
+            for p in params:
+                p.grad = None
+            with trainer.frozen_norm_stats():
+                y = trainer.forward(meta, rng_seed=self.val_seed(step, k), grad=True)
+                loss = trainer.val_objective(y, meta) / self.direction_batches
+                loss.backward()
+            for t, p in zip(total, params):
+                if p.grad is not None:
+                    t.add_(p.grad.detach().float())
+            losses.append(float(loss.detach()) * self.direction_batches)
+            metas.append(meta)
+        for p in params:
+            p.grad = None
+        norm = float(torch.sqrt(sum((g * g).sum() for g in total)))
+        if not (math.isfinite(norm) and norm > 0):
+            return None, norm, float(np.mean(losses)), metas
+        return [g / norm for g in total], norm, float(np.mean(losses)), metas
+
+    def refresh(self, trainer, step):
+        """Recompute the cached direction; logs one window_steer.tsv row."""
+        t0 = time.time()
+        row = {"step": step, "epoch": trainer._epoch}
+        units, metas = {}, {}
+        for part in self.steer:
+            u, norm, loss, m = self.part_gradient(trainer, part, step)
+            row[f"L_{part}"], row[f"g_{part}_norm"] = loss, norm
+            units[part], metas[part] = u, m
+        parts = list(units)
+        for i, a in enumerate(parts):
+            for b in parts[i + 1 :]:
+                if units[a] is not None and units[b] is not None:
+                    row[f"cos_{a}_{b}"] = float(
+                        sum((x * y).sum() for x, y in zip(units[a], units[b]))
+                    )
+        usable = [p for p in parts if units[p] is not None and self.steer[p] > 0]
+        direction = None
+        if usable:
+            mix = [
+                sum(self.steer[p] * units[p][j] for p in usable)
+                for j in range(len(units[usable[0]]))
+            ]
+            norm = float(torch.sqrt(sum((d * d).sum() for d in mix)))
+            if math.isfinite(norm) and norm > 0:
+                direction = [d / norm for d in mix]
+        self.direction = direction
+        self._direction_step, self._epoch_of_direction = step, trainer._epoch
+        self.refreshes += 1
+        ratio = float("nan")
+        if direction is not None and self.check and "coverage" in self.steer:
+            ratio = self.fd_check(trainer, metas["coverage"][0], direction, step)
+        row["fd_check_ratio"] = ratio
+        row["usable_parts"] = ",".join(usable)
+        row["seconds"] = round(time.time() - t0, 4)
+        trainer.log_hook_update(row, "window_steer.tsv")
+
+    def fd_check(self, trainer, meta, direction, step):
+        """FD derivative of the coverage objective along the direction on one meta
+        batch vs the exact directional derivative (autograd); ~1 when resolved."""
+        eps = self.step_size(trainer)
+        dtype = self.resolved_fd_dtype(trainer)
+        params = trainer.trainable_params()
+        for p in params:
+            p.grad = None
+        with trainer.frozen_norm_stats():
+            y = trainer.forward(meta, rng_seed=self.val_seed(step, 0), grad=True)
+            trainer.val_objective(y, meta).backward()
+        exact = float(
+            sum(
+                (p.grad.detach().float() * d).sum()
+                for p, d in zip(params, direction)
+                if p.grad is not None
+            )
+        )
+        for p in params:
+            p.grad = None
+        vals = []
+        for sign in (1, -1):
+            trainer.perturb_params(direction, sign * eps)
+            with torch.no_grad():
+                y = trainer.forward(meta, rng_seed=self.val_seed(step, 0), dtype=dtype)
+                vals.append(float(trainer.val_objective(y, meta, dtype=dtype)))
+            trainer.restore_params()
+        fd = (vals[0] - vals[1]) / (2 * eps)
+        ratio = fd / exact if exact else float("nan")
+        if not (abs(ratio - 1) <= self.check_tol):
+            msg = (
+                f"window weights, step {step}: FD derivative {fd:.4g} vs exact {exact:.4g} "
+                f"(ratio {ratio:.3g}); the finite difference isn't resolved (fd_dtype / eps)"
+            )
+            if self.check_action == "abort":
+                raise RuntimeError(msg)
+            warnings.warn(msg)
+        return ratio
+
+    def alignment(self, trainer, batch, direction, step, eps=None, dtype=None):
+        """(a for the batch windows, their seq_index): d/dw_i of the central
+        difference of L_train along ``direction``."""
+        eps = self.step_size(trainer) if eps is None else eps
+        dtype = self.resolved_fd_dtype(trainer) if dtype is None else dtype
+        seed = self.fd_seed(step)
+        trainer.perturb_params(direction, eps)
+        y_plus = trainer.forward(batch, rng_seed=seed, dtype=dtype).detach()
+        trainer.restore_params()
+        trainer.perturb_params(direction, -eps)
+        y_minus = trainer.forward(batch, rng_seed=seed, dtype=dtype).detach()
+        trainer.restore_params()
+        w = self._weights(trainer).detach().clone().requires_grad_(True)
+        diff = trainer.loss_from_pred(
+            y_plus, batch, di=self.di, dtype=dtype, sample_weights=w
+        ) - trainer.loss_from_pred(
+            y_minus, batch, di=self.di, dtype=dtype, sample_weights=w
+        )
+        (grad,) = torch.autograd.grad(diff / (2 * eps), w)
+        idx = trainer.to_device(batch).seq_index.long()
+        # a window appearing twice in a batch gets its summed alignment once
+        uniq = torch.unique(idx)
+        return grad[uniq], uniq
+
+    # -- hook entry points ---------------------------------------------------------
+
+    def before_step(self, trainer, batch, di):
+        step = trainer._step
+        if di != self.di or step < self.warmup_steps or step % self.every:
+            return
+        t0 = time.time()
+        W = self._weights(trainer)
+        stale = (
+            self.direction is None
+            or self._epoch_of_direction != trainer._epoch
+            or step - self._direction_step >= self.refresh_every
+        )
+        if stale:
+            self.refresh(trainer, step)
+        a = idx = None
+        eps = self.step_size(trainer)
+        if self.direction is not None:
+            a, idx = self.alignment(trainer, batch, self.direction, step, eps)
+        rms = float(a.pow(2).mean().sqrt()) if a is not None else float("nan")
+        skipped = a is None or not torch.isfinite(a).all() or not math.isfinite(rms)
+        if skipped:
+            self.skipped += 1
+            warnings.warn(
+                f"window weights, step {step}: no direction or non-finite alignment; skipped"
+            )
+        else:
+            self.scale = (
+                rms if self.scale is None else self.ema * self.scale + (1 - self.ema) * rms
+            )
+            if self.eta != 0 and self.scale > 0:
+                new = W.detach().clone()
+                new[idx] = new[idx] * torch.exp(self.eta * a / self.scale)
+                proj = loss_weights.project_weights(
+                    new[:, None], self._mask(trainer), self.lo, self.hi
+                )
+                proj = torch.as_tensor(proj[:, 0], dtype=W.dtype, device=W.device)
+                train = torch.as_tensor(self._mask(trainer), device=W.device) > 0
+                with torch.no_grad():
+                    W[train] = proj[train]  # windows outside training stay as they were
+        self.updates += 1
+        mask = torch.as_tensor(self._mask(trainer), device=W.device) > 0
+        wt = W[mask].double()
+        row = {
+            "step": step,
+            "epoch": trainer._epoch,
+            "refreshed": int(stale),
+            "skipped": int(skipped),
+            "eps": eps,
+            "n_windows": 0 if idx is None else len(idx),
+            "a_mean": float("nan") if a is None else float(a.mean()),
+            "a_rms": rms,
+            "a_scale": float("nan") if self.scale is None else self.scale,
+            "w_batch": "" if idx is None else ",".join(f"{float(W[i]):.4g}" for i in idx),
+            "w_min": float(wt.min()),
+            "w_max": float(wt.max()),
+            "w_sd": float(wt.std()),
+            "w_eff_frac": float(wt.mean() ** 2 / (wt * wt).mean()),
+            "seconds": round(time.time() - t0, 4),
+        }
+        trainer.log_hook_update(row, "window_weights.tsv")
+
+    def on_epoch_end(self, trainer, epoch):
+        ds = trainer.train_data[self.di]
+        W = self._weights(trainer).detach().cpu().numpy()
+        rows = ds.seqs_bed.iloc[ds.seq_indexes][["chrom", "start", "end"]].copy()
+        rows["weight"] = W[ds.seq_indexes]
+        rows.to_csv(
+            f"{trainer.out_dir}/window_weights_e{epoch}.tsv.gz", sep="\t", index=False
+        )

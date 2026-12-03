@@ -206,6 +206,14 @@ class SeqNNModule(pl.LightningModule):
         )
         self.__dict__["dev_module"] = dev_module
         self._init_metrics(device)
+        world = self.trainer.world_size
+        for di, ed in enumerate(self.eval_data):
+            if len(ed) < world:
+                # an empty shard would desynchronize the metric reductions
+                raise ValueError(
+                    f"eval dataset {di} has {len(ed)} windows, fewer than the "
+                    f"{world} ranks"
+                )
         self._eval_loaders = [self._eval_loader(ed) for ed in self.eval_data]
         if rank0:
             self.saved_best_files = sorted(
@@ -782,6 +790,12 @@ class SeqNNModule(pl.LightningModule):
             )
         if s["epoch_done"]:
             self._start_epoch = s["epoch"] + 1
+            if (
+                self._start_epoch >= self.train_epochs_min
+                and self.unimproved > self.patience
+            ):
+                # the run had stopped early (Trainer checks this at the loop top)
+                self._start_epoch = self.train_epochs_max
         else:
             self._start_epoch = s["epoch"]
             self._pending = (

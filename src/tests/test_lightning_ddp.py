@@ -76,7 +76,7 @@ def test_two_ranks_of_one_equal_one_rank_of_two(tmp_path):
         for k in a
     }
     print("max relative weight differences:", diffs)
-    assert max(diffs.values()) < 1e-2  # bf16: batched vs unbatched convolutions
+    assert max(diffs.values()) < 1e-2  # bf16 batched vs unbatched convs; seen 2.2e-3
     n1, n2 = numbers(out1), numbers(out2)
     assert len(n1) == len(n2) == 3
     for e1, e2 in zip(n1, n2):
@@ -88,8 +88,11 @@ def test_two_ranks_of_one_equal_one_rank_of_two(tmp_path):
         assert e1["valid_r"] == pytest.approx(e2["valid_r"], abs=1e-2)  # r ~ 0 here
 
 
-def test_ddp_resume_is_exact(tmp_path):
-    """Schedule-free + BatchNorm + bf16 on 2 ranks; killed after a mid-epoch save."""
+@pytest.mark.parametrize("stop_after", [1, 2, 4])
+def test_ddp_resume_is_exact(tmp_path, stop_after):
+    """Schedule-free + BatchNorm + bf16 on 2 ranks; killed after save k: 1 = epoch 0
+    end, 2 = mid-epoch 1, 4 = after epoch 2's last step, before its end (2 steps per
+    epoch, a save every 3 steps and at each epoch end)."""
     data = H.make_data(tmp_path / "data")
     p = H.schedule_free(H.params(epochs=3, multi_gpu_lr_rule="none", batch_size=1))
     p["train"]["checkpoint_every_steps"] = 3
@@ -97,13 +100,8 @@ def test_ddp_resume_is_exact(tmp_path):
     ref = tmp_path / "ref"
     run_ddp(ref, pf, data)
     out = tmp_path / "resumed"
-    r = run_ddp(
-        out,
-        pf,
-        data,
-        env_extra={"BASKERVILLE_PL_TEST_STOP_AFTER_SAVES": "2"},
-        check=False,
-    )
+    env = {"BASKERVILLE_PL_TEST_STOP_AFTER_SAVES": str(stop_after)}
+    r = run_ddp(out, pf, data, env_extra=env, check=False)
     assert r.returncode != 0 and "SimulatedInterrupt" in r.stderr
     assert len(list(out.glob("last.rank*.pt"))) == 2
     run_ddp(out, pf, data)
@@ -112,6 +110,36 @@ def test_ddp_resume_is_exact(tmp_path):
     same_tensors(a["model"], b["model"])
     same_optimizer(a["optimizer"], b["optimizer"])
     same_tensors(load(out / "model_best.pth"), load(ref / "model_best.pth"))
+
+
+def test_uneven_validation_shards_equal_one_process(tmp_path):
+    """lr 0 (the model stays at its init): validation metrics from 3 ranks with uneven
+    shards (1/2/1 windows) equal one process's. Batch 1, so the logged loss (sum of
+    batch means / examples) is a plain mean either way."""
+    data = H.make_data(tmp_path / "data")
+    p = H.no_batchnorm(
+        H.params(epochs=1, multi_gpu_lr_rule="none", batch_size=1, learning_rate=0.0)
+    )
+    pf = H.write_params(tmp_path, p, "p")
+    out1, out3 = tmp_path / "w1", tmp_path / "w3"
+    run_ddp(out1, pf, data, devices=1)
+    run_ddp(out3, pf, data, devices=3)
+    v1, v3 = numbers(out1)[0], numbers(out3)[0]
+    for key in ("valid_loss", "valid_r2"):
+        assert v1[key] == pytest.approx(v3[key], abs=2e-5), key
+    # torchmetrics' Pearson is float32; at init the predictions are nearly constant
+    # (spread ~1e-3 of their mean), so both the streaming and the cross-rank merge
+    # lose precision: a synthetic check gave 1-process 4.9e-4 and 3-shard 2.4e-4
+    # off float64 at that spread, both ~5e-7 at a realistic spread. Seen 2e-4 here.
+    assert v1["valid_r"] == pytest.approx(v3["valid_r"], abs=1e-3)
+
+
+def test_fewer_validation_windows_than_ranks_refused(tmp_path):
+    data = H.make_data(tmp_path / "data")  # 4 validation windows
+    p = H.params(epochs=1, multi_gpu_lr_rule="none", batch_size=1)
+    pf = H.write_params(tmp_path, p, "p")
+    r = run_ddp(tmp_path / "out", pf, data, devices=5, check=False)
+    assert r.returncode != 0 and "fewer than the" in r.stderr
 
 
 def test_ddp_world_size_change_needs_flag(tmp_path):

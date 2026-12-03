@@ -208,17 +208,100 @@ def test_finished_run_resumes_to_nothing(tmp_path):
     assert log_lines(out) == before
 
 
-def test_model_best_loads_in_seqnn(tmp_path):
+def test_model_best_reproduces_logged_validation(tmp_path):
+    """model_best.pth is the epoch-end (schedule-free eval point) model: equal to the
+    model in last.ckpt after a 1-epoch run, loadable with SeqNN.restore (strict), and
+    the restored model reproduces the logged validation loss and r."""
+    from baskerville.dataset import SeqDataset
+    from baskerville.lightning import science
+    from baskerville.metrics import DatasetMetrics
+
     data = H.make_data(tmp_path / "data")
-    p = H.schedule_free(H.params(epochs=2))
-    p["train"]["compile"] = False
+    p = H.schedule_free(H.params(epochs=1))
     pf = H.write_params(tmp_path, p, "p")
     out = run_pl(tmp_path / "out", pf, data)
-    m = SeqNN(p["model"])
-    m.restore(str(out / "model_best.pth"))  # strict
     state = load(out / "model_best.pth")
     assert not any(k.startswith("_orig_mod.") for k in state)
-    same_tensors(m.model.state_dict(), state)
+    same_tensors(state, load(out / "last.ckpt")["model"])
+    m = SeqNN(p["model"])
+    m.restore(str(out / "model_best.pth"))  # strict
+    m.model.eval()
+    valid = SeqDataset(str(data), "valid", mode="eval", fold=0)
+    loss_fn = science.build_loss_fn(p["train"])
+    dm = DatasetMetrics(True, False, valid.num_targets, None, "cpu")
+    loader = torch.utils.data.DataLoader(
+        valid, batch_size=p["train"]["batch_size"], collate_fn=science.BatchData.collate
+    )
+    with torch.no_grad():
+        for bd in loader:
+            x, y, *_ = science.unpack_batch(bd, "cpu")
+            with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+                yh = m.model(x, 0)
+                loss = loss_fn(yh.coverage, y)
+            dm.update(yh, y, None, None, loss, x.shape[0])
+    got = dm.compute()
+    logged = dict(
+        (k, float(v))
+        for k, v in re.findall(r"(valid_\w+): (-?\d+\.\d+)", log_lines(out)[1])
+    )
+    assert got["loss"] == pytest.approx(logged["valid_loss"], abs=1e-5)
+    assert got["r"] == pytest.approx(logged["valid_r"], abs=1e-4)
+
+
+def test_compile_runs_and_stays_close(tmp_path):
+    """torch.compile (model and loss, as the small/full configs use): runs, and gives
+    the eager run's results to bf16 kernel-fusion precision."""
+    data = H.make_data(tmp_path / "data")
+    outs = {}
+    for c in (False, True):
+        p = H.schedule_free(H.params(epochs=2))
+        p["train"]["compile"] = c
+        pf = H.write_params(tmp_path, p, f"c{int(c)}")
+        outs[c] = run_pl(tmp_path / f"c{int(c)}", pf, data)
+    a, b = load(outs[False] / "model_best.pth"), load(outs[True] / "model_best.pth")
+    assert sorted(a) == sorted(b)
+    for k in a:
+        torch.testing.assert_close(a[k], b[k], rtol=0.05, atol=1e-2)
+    la = [ln for ln in log_lines(outs[False]) if "valid_loss" in ln]
+    lb = [ln for ln in log_lines(outs[True]) if "valid_loss" in ln]
+    for x, y in zip(la, lb):
+        va = float(re.search(r"valid_loss: (\S+)", x).group(1))
+        vb = float(re.search(r"valid_loss: (\S+)", y).group(1))
+        assert va == pytest.approx(vb, rel=1e-3)
+
+
+def test_early_stopped_run_stays_stopped(tmp_path):
+    data = H.make_data(tmp_path / "data")
+    p = H.params(
+        epochs=6, patience=0, learning_rate=0.0
+    )  # no improvement after epoch 0
+    pf = H.write_params(tmp_path, p, "p")
+    out = run_pl(tmp_path / "out", pf, data)
+    before = log_lines(out)
+    assert '"early_stop"' in (out / "COMPLETE").read_text()
+    run_pl(out, pf, data)
+    assert log_lines(out) == before
+    assert '"early_stop"' in (out / "COMPLETE").read_text()
+
+
+def test_single_device_under_torchrun_env(tmp_path, monkeypatch):
+    """The Flyte runner starts tasks under torchrun (nproc 1 for 1 GPU): the command
+    inherits RANK / WORLD_SIZE / TORCHELASTIC_RUN_ID etc.; a 1-device run must work."""
+    for k, v in {
+        "TORCHELASTIC_RUN_ID": "test",
+        "RANK": "0",
+        "LOCAL_RANK": "0",
+        "GROUP_RANK": "0",
+        "WORLD_SIZE": "1",
+        "LOCAL_WORLD_SIZE": "1",
+        "MASTER_ADDR": "127.0.0.1",
+        "MASTER_PORT": "29533",
+    }.items():
+        monkeypatch.setenv(k, v)
+    data = H.make_data(tmp_path / "data")
+    pf = H.write_params(tmp_path, H.params(epochs=1), "p")
+    out = run_pl(tmp_path / "out", pf, data)
+    assert (out / "COMPLETE").exists()
 
 
 def test_multi_device_needs_lr_rule(tmp_path):

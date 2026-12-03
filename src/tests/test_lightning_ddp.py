@@ -1,0 +1,147 @@
+"""hound_train_pl with DDP on 2 CPU processes (gloo), launched as in production
+(``python -m baskerville.scripts.hound_train_pl --devices 2``)."""
+
+import os
+import re
+import subprocess
+import sys
+
+import pytest
+
+pytest.importorskip(
+    "pytorch_lightning", reason="pytorch_lightning overlay not on PYTHONPATH"
+)
+
+from baskerville.seqnn import SeqNN  # noqa: E402
+from tests import lightning_helpers as H  # noqa: E402
+from tests.test_lightning_parity import load, log_lines, same_optimizer, same_tensors  # noqa: E402
+
+NUM = re.compile(r"(\w+): (-?\d+\.\d+)")
+
+
+def run_ddp(out, pf, *data, devices=2, env_extra=None, check=True):
+    env = dict(os.environ, **(env_extra or {}))
+    env.setdefault("PYTHONPATH", os.pathsep.join(sys.path))
+    cmd = [
+        sys.executable,
+        "-m",
+        "baskerville.scripts.hound_train_pl",
+        "-o",
+        str(out),
+        "--fold",
+        "0",
+        "--accelerator",
+        "cpu",
+        "--devices",
+        str(devices),
+        str(pf),
+        *map(str, data),
+    ]
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    if check and r.returncode != 0:
+        raise AssertionError(
+            f"exit {r.returncode}\n{r.stdout[-3000:]}\n{r.stderr[-6000:]}"
+        )
+    return r
+
+
+def numbers(out):
+    """Per epoch line, the metric values (train_loss, valid_r, ...)."""
+    return [
+        dict((k, float(v)) for k, v in NUM.findall(line))
+        for line in log_lines(out)
+        if "Data" in line
+    ]
+
+
+def ddp_params(**train):
+    # bf16 as in every config (baskerville's fp16 one-hot input needs autocast)
+    return H.no_batchnorm(H.params(epochs=3, multi_gpu_lr_rule="none", **train))
+
+
+def test_two_ranks_of_one_equal_one_rank_of_two(tmp_path):
+    """Global batch 2 either way (same examples per step): DDP's averaged gradient is
+    the gradient of the global-batch mean, and the sharded validation metrics are the
+    whole-set metrics. BatchNorm-free model (per-rank batch statistics differ by design)."""
+    data = H.make_data(tmp_path / "data")
+    one = H.write_params(tmp_path, ddp_params(batch_size=2), "one")
+    two = H.write_params(tmp_path, ddp_params(batch_size=1), "two")
+    out1 = tmp_path / "w1"
+    run_ddp(out1, one, data, devices=1)
+    out2 = tmp_path / "w2"
+    run_ddp(out2, two, data, devices=2)
+    a, b = load(out1 / "last.ckpt")["model"], load(out2 / "last.ckpt")["model"]
+    diffs = {
+        k: (a[k] - b[k]).abs().max().item() / (a[k].abs().max().item() + 1e-12)
+        for k in a
+    }
+    print("max relative weight differences:", diffs)
+    assert max(diffs.values()) < 1e-2  # bf16: batched vs unbatched convolutions
+    n1, n2 = numbers(out1), numbers(out2)
+    assert len(n1) == len(n2) == 3
+    for e1, e2 in zip(n1, n2):
+        # logged loss = sum of batch-mean losses / examples (baskerville), so it
+        # scales with 1 / per-rank batch: x2 for batch 1 vs 2
+        for key in ("valid_loss", "train_loss"):
+            assert 2 * e1[key] == pytest.approx(e2[key], rel=2e-3), key
+        assert e1["valid_r2"] == pytest.approx(e2["valid_r2"], abs=2e-3)
+        assert e1["valid_r"] == pytest.approx(e2["valid_r"], abs=1e-2)  # r ~ 0 here
+
+
+def test_ddp_resume_is_exact(tmp_path):
+    """Schedule-free + BatchNorm + bf16 on 2 ranks; killed after a mid-epoch save."""
+    data = H.make_data(tmp_path / "data")
+    p = H.schedule_free(H.params(epochs=3, multi_gpu_lr_rule="none", batch_size=1))
+    p["train"]["checkpoint_every_steps"] = 3
+    pf = H.write_params(tmp_path, p, "p")
+    ref = tmp_path / "ref"
+    run_ddp(ref, pf, data)
+    out = tmp_path / "resumed"
+    r = run_ddp(
+        out,
+        pf,
+        data,
+        env_extra={"BASKERVILLE_PL_TEST_STOP_AFTER_SAVES": "2"},
+        check=False,
+    )
+    assert r.returncode != 0 and "SimulatedInterrupt" in r.stderr
+    assert len(list(out.glob("last.rank*.pt"))) == 2
+    run_ddp(out, pf, data)
+    assert log_lines(out) == log_lines(ref)
+    a, b = load(out / "last.ckpt"), load(ref / "last.ckpt")
+    same_tensors(a["model"], b["model"])
+    same_optimizer(a["optimizer"], b["optimizer"])
+    same_tensors(load(out / "model_best.pth"), load(ref / "model_best.pth"))
+
+
+def test_ddp_world_size_change_needs_flag(tmp_path):
+    data = H.make_data(tmp_path / "data")
+    p = H.params(epochs=2, multi_gpu_lr_rule="none", batch_size=1)
+    pf = H.write_params(tmp_path, p, "p")
+    out = tmp_path / "out"
+    run_ddp(
+        out,
+        pf,
+        data,
+        devices=2,
+        env_extra={"BASKERVILLE_PL_TEST_STOP_AFTER_SAVES": "1"},
+        check=False,
+    )
+    r = run_ddp(out, pf, data, devices=1, check=False)
+    assert r.returncode != 0 and "allow_world_size_change" in r.stderr
+
+
+def test_ddp_two_heads_and_model_best(tmp_path):
+    """Two datasets (heads): every step is one dataset on all ranks; unused-head
+    gradients are handled (find_unused_parameters). model_best loads strictly."""
+    p = H.two_heads(
+        H.schedule_free(H.params(epochs=2, multi_gpu_lr_rule="none", batch_size=1))
+    )
+    pf = H.write_params(tmp_path, p, "p")
+    d1, d2 = H.make_data(tmp_path / "d1"), H.make_data(tmp_path / "d2")
+    out = tmp_path / "out"
+    run_ddp(out, pf, d1, d2)
+    assert (out / "COMPLETE").exists()
+    m = SeqNN(p["model"])
+    m.restore(str(out / "model_best.pth"))
+    assert len(numbers(out)) == 2 * 2  # 2 epochs x 2 datasets

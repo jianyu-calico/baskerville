@@ -488,6 +488,133 @@ class Final(nn.Module):
         return x
 
 
+def _output_activation(output_act):
+    """Output activation module by name (as in Final)."""
+    acts = {"softplus": nn.Softplus, "sigmoid": nn.Sigmoid, "linear": nn.Identity}
+    if output_act == "softmax":
+        return nn.Softmax(dim=1)
+    if output_act not in acts:
+        raise ValueError(
+            f"Unsupported output_act={output_act!r}; expected "
+            "'softplus', 'softmax', 'sigmoid', or 'linear'."
+        )
+    return acts[output_act]()
+
+
+class FinalMLP(nn.Module):
+    """Shared two-layer output head: norm -> act -> 1x1 conv (in -> hidden) -> act ->
+    1x1 conv (hidden -> num_targets) -> output activation.
+
+    The capacity control for FinalGrouped (choose ``hidden`` to match its parameter
+    count). Both convs use Final's Kaiming (fan_in) initialisation, so the initial
+    output scale is close to Final's.
+
+    Args:
+        in_channels (int): Number of input channels.
+        num_targets (int): Number of targets.
+        hidden (int): Hidden width.
+        act_func (str): Activation (also between the two layers).
+        norm_type (str): Normalization before the first activation.
+        output_act (str): Output activation, as in Final.
+    """
+
+    def __init__(
+        self,
+        in_channels,
+        num_targets,
+        hidden=64,
+        act_func="gelu",
+        norm_type="batch",
+        output_act="softplus",
+    ):
+        super().__init__()
+        self.num_targets = num_targets
+        self.output_act_name = output_act
+        self.norm = Norm(norm_type, in_dim=in_channels)
+        self.act = Activation(act_func)
+        self.hidden = nn.Conv1d(in_channels, hidden, kernel_size=1)
+        self.act_hidden = Activation(act_func)
+        self.conv = nn.Conv1d(hidden, num_targets, kernel_size=1)
+        for c in (self.hidden, self.conv):
+            nn.init.kaiming_normal_(c.weight, mode="fan_in", nonlinearity="relu")
+        self.output_act = _output_activation(output_act)
+
+    def forward(self, x):
+        x = self.act(self.norm(x))
+        x = self.conv(self.act_hidden(self.hidden(x)))
+        return self.output_act(x)
+
+
+class FinalGrouped(nn.Module):
+    """Cell-type-group output head: norm -> act, then per track group g a private
+    two-layer MLP, 1x1 conv (in -> hidden) -> act -> 1x1 conv (hidden -> the group's
+    tracks); the outputs are put back in the original track order, then the output
+    activation.
+
+    ``groups`` gives each target's group label (length num_targets, any hashable
+    labels; group order = first appearance). The first layers of all groups are one
+    conv (in -> G x hidden; the same parameters as G separate convs); the second
+    layers are one conv per group. Both use Final's Kaiming (fan_in) initialisation.
+    Strand partners should share a group.
+
+    Args:
+        in_channels (int): Number of input channels.
+        num_targets (int): Number of targets.
+        groups (list): Group label per target.
+        hidden (int): Hidden width per group.
+        act_func (str): Activation (also between the two layers).
+        norm_type (str): Normalization before the first activation.
+        output_act (str): Output activation, as in Final.
+    """
+
+    def __init__(
+        self,
+        in_channels,
+        num_targets,
+        groups,
+        hidden=64,
+        act_func="gelu",
+        norm_type="batch",
+        output_act="softplus",
+    ):
+        super().__init__()
+        groups = list(groups)
+        if len(groups) != num_targets:
+            raise ValueError(
+                f"FinalGrouped: {len(groups)} group labels for {num_targets} targets"
+            )
+        self.num_targets = num_targets
+        self.output_act_name = output_act
+        self.hidden_dim = hidden
+        names = list(dict.fromkeys(groups))
+        self.group_names = names
+        members = [[t for t, g in enumerate(groups) if g == n] for n in names]
+        self.group_sizes = [len(m) for m in members]
+        concat = [t for m in members for t in m]  # target index at each concatenated slot
+        order = torch.empty(num_targets, dtype=torch.long)
+        order[torch.tensor(concat)] = torch.arange(num_targets)
+        self.register_buffer("order", order, persistent=False)  # slot of each target
+        self.norm = Norm(norm_type, in_dim=in_channels)
+        self.act = Activation(act_func)
+        self.hidden = nn.Conv1d(in_channels, hidden * len(names), kernel_size=1)
+        self.act_hidden = Activation(act_func)
+        self.out = nn.ModuleList(
+            [nn.Conv1d(hidden, n, kernel_size=1) for n in self.group_sizes]
+        )
+        nn.init.kaiming_normal_(self.hidden.weight, mode="fan_in", nonlinearity="relu")
+        for c in self.out:
+            nn.init.kaiming_normal_(c.weight, mode="fan_in", nonlinearity="relu")
+        self.output_act = _output_activation(output_act)
+
+    def forward(self, x):
+        x = self.act(self.norm(x))
+        h = self.act_hidden(self.hidden(x))
+        hs = torch.split(h, self.hidden_dim, dim=1)
+        y = torch.cat([conv(hg) for conv, hg in zip(self.out, hs)], dim=1)
+        y = y.index_select(1, self.order)
+        return self.output_act(y)
+
+
 class FinalBorzoi(nn.Module):
     """Legacy Borzoi head: conv_nac expansion followed by activated projection.
 
@@ -1542,6 +1669,8 @@ name_module = {
     "Crop": Crop,
     "Final": Final,
     "FinalBorzoi": FinalBorzoi,
+    "FinalGrouped": FinalGrouped,
+    "FinalMLP": FinalMLP,
     "FinalGene": FinalGene,
     "HydraBlock": HydraBlock,
     "HydraTower": HydraTower,

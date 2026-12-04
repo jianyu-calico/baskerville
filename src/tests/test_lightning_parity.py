@@ -7,6 +7,7 @@ state. (On GPUs, nondeterministic kernels make runs only close, not identical.)
 """
 
 import re
+import shutil
 
 import pytest
 import torch
@@ -187,85 +188,114 @@ def test_resume_is_exact(tmp_path, monkeypatch, stop_after, label):
     a, b = load(out / "last.ckpt"), load(ref / "last.ckpt")
     same_tensors(a["model"], b["model"])
     same_optimizer(a["optimizer"], b["optimizer"])
-    # two fixed slots per rank, whatever the number of saves
-    assert {f.name for f in out.glob("last.rank*.pt")} <= {
-        "last.rank0.slot0.pt",
-        "last.rank0.slot1.pt",
-    }
-    assert {f.name for f in ref.glob("last.rank*.pt")} == {
-        "last.rank0.slot0.pt",
-        "last.rank0.slot1.pt",
-    }
+    # one file holds the whole save; no rank files left behind
+    assert not list(out.glob("last.rank*")) and not list(ref.glob("last.rank*"))
 
 
-@pytest.mark.parametrize("kill_in_save", [1, 2, 3])
-def test_kill_during_a_save_resumes_from_the_previous_one(
-    tmp_path, monkeypatch, kill_in_save
-):
-    """A kill after the rank file is written but before last.ckpt: the new slot holds a
-    save last.ckpt doesn't name; resume uses the previous save (or starts over, for the
-    first save) and the run ends exactly as an uninterrupted one."""
+def kill_mid_save(out, pf, data, monkeypatch, k):
+    monkeypatch.setenv("BASKERVILLE_PL_TEST_KILL_MID_SAVE", str(k))
+    with pytest.raises(SimulatedInterrupt, match="killed during save"):
+        run_pl(out, pf, data)
+    monkeypatch.delenv("BASKERVILLE_PL_TEST_KILL_MID_SAVE")
+
+
+def stop_after(out, pf, data, monkeypatch, k):
+    monkeypatch.setenv("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES", str(k))
+    with pytest.raises(SimulatedInterrupt, match="stopped after save"):
+        run_pl(out, pf, data)
+    monkeypatch.delenv("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES")
+
+
+def resumable_setup(tmp_path):
+    # 2 steps per epoch, a save every 3 steps and at each epoch end: saves 1 (epoch 0
+    # end), 2 (step 3), 3 (epoch 1 end), 4 (step 6 = epoch 2's last step), 5 (epoch 2 end)
     p = H.schedule_free(H.params(epochs=3))
     p["train"]["checkpoint_every_steps"] = 3
     data = H.make_data(tmp_path / "data")
     pf = H.write_params(tmp_path, p, "p")
-    out = tmp_path / "out"
-    monkeypatch.setenv("BASKERVILLE_PL_TEST_KILL_MID_SAVE", str(kill_in_save))
-    with pytest.raises(SimulatedInterrupt, match="killed during save"):
-        run_pl(out, pf, data)
-    monkeypatch.delenv("BASKERVILLE_PL_TEST_KILL_MID_SAVE")
-    if kill_in_save == 1:
-        assert not (out / "last.ckpt").exists()
-    run_pl(out, pf, data)
-    ref = run_pl(tmp_path / "ref", pf, data)
+    return pf, data
+
+
+def same_run(out, ref):
     assert log_lines(out) == log_lines(ref)
+    assert (out / "metrics.tsv").read_text() == (ref / "metrics.tsv").read_text()
     a, b = load(out / "last.ckpt"), load(ref / "last.ckpt")
     same_tensors(a["model"], b["model"])
     same_optimizer(a["optimizer"], b["optimizer"])
+    same_tensors(load(out / "model_best.pth"), load(ref / "model_best.pth"))
 
 
-def test_resume_refuses_a_rank_file_of_another_save(tmp_path, monkeypatch):
-    p = H.params(epochs=3)
-    p["train"]["checkpoint_every_steps"] = 3
-    data = H.make_data(tmp_path / "data")
-    pf = H.write_params(tmp_path, p, "p")
+@pytest.mark.parametrize("kill_in_save", [1, 2, 3, 4, 5])
+def test_kill_during_a_save_resumes_from_the_previous_one(
+    tmp_path, monkeypatch, kill_in_save
+):
+    """A kill after the rank state is written but before last.ckpt: resume uses the
+    previous save (or starts over, for the first) and ends as an uninterrupted run."""
+    pf, data = resumable_setup(tmp_path)
     out = tmp_path / "out"
-    monkeypatch.setenv("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES", "2")
-    with pytest.raises(SimulatedInterrupt):
-        run_pl(out, pf, data)
-    monkeypatch.delenv("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES")
-    slot = load(out / "last.ckpt")["slot"]
-    other = out / f"last.rank0.slot{1 - slot}.pt"
-    (out / f"last.rank0.slot{slot}.pt").write_bytes(other.read_bytes())
-    with pytest.raises(ValueError, match="holds save"):
+    kill_mid_save(out, pf, data, monkeypatch, kill_in_save)
+    if kill_in_save == 1:
+        assert not (out / "last.ckpt").exists()
+    run_pl(out, pf, data)
+    same_run(out, run_pl(tmp_path / "ref", pf, data))
+
+
+def test_stop_after_odd_save_then_kill_mid_save(tmp_path, monkeypatch):
+    """(checker, 2026-12-04) resume from save 3, then a kill inside the next save, then
+    two kills in a row: each resume continues from the last complete save."""
+    pf, data = resumable_setup(tmp_path)
+    out = tmp_path / "out"
+    stop_after(out, pf, data, monkeypatch, 3)
+    kill_mid_save(out, pf, data, monkeypatch, 1)
+    assert load(out / "last.ckpt")["save_id"] == "4-1"  # save 3 (epoch 1 end, step 4)
+    kill_mid_save(out, pf, data, monkeypatch, 1)
+    run_pl(out, pf, data)
+    same_run(out, run_pl(tmp_path / "ref", pf, data))
+
+
+@pytest.mark.parametrize("save", [1, 2, 3, 4])
+def test_any_copy_of_last_ckpt_alone_resumes(tmp_path, monkeypatch, save):
+    """What an upload-only sync can leave in the bucket: an older last.ckpt next to
+    newer logs and files, and leftovers of the next save (its pending rank file, .tmp
+    files). last.ckpt alone is a complete save: resuming from it is exact."""
+    pf, data = resumable_setup(tmp_path)
+    snap = tmp_path / "snap"
+    stop_after(snap, pf, data, monkeypatch, save)
+    later = tmp_path / "later"
+    stop_after(later, pf, data, monkeypatch, save + 1)
+    bucket = tmp_path / "bucket"
+    shutil.copytree(later, bucket)  # newer logs and model_best files
+    shutil.copy(snap / "last.ckpt", bucket / "last.ckpt")  # the older save
+    (bucket / "last.rank0.pending.pt").write_bytes(b"torn")
+    (bucket / "last.ckpt.tmp").write_bytes(b"torn")
+    run_pl(bucket, pf, data)
+    same_run(bucket, run_pl(tmp_path / "ref", pf, data))
+    assert not list(bucket.glob("last.rank*"))
+
+
+def test_resume_refuses_a_rank_state_of_another_save(tmp_path, monkeypatch):
+    pf, data = resumable_setup(tmp_path)
+    out = tmp_path / "out"
+    stop_after(out, pf, data, monkeypatch, 2)
+    s = load(out / "last.ckpt")
+    s["ranks"][0]["save_id"] = "0-0"
+    torch.save(s, out / "last.ckpt")
+    with pytest.raises(ValueError, match="state is save"):
         run_pl(out, pf, data)
 
 
 def test_resume_of_a_per_save_named_checkpoint(tmp_path, monkeypatch):
-    """Checkpoints from c698392 and earlier (last.rank{r}.{save_id}.pt, no slot in
-    last.ckpt) still resume exactly; the old-style file is then removed."""
-    p = H.schedule_free(H.params(epochs=3))
-    p["train"]["checkpoint_every_steps"] = 3
-    data = H.make_data(tmp_path / "data")
-    pf = H.write_params(tmp_path, p, "p")
+    """Checkpoints from c698392 and earlier (last.rank{r}.{save_id}.pt beside a
+    last.ckpt without "ranks") still resume exactly; the old file is then removed."""
+    pf, data = resumable_setup(tmp_path)
     out = tmp_path / "out"
-    monkeypatch.setenv("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES", "2")
-    with pytest.raises(SimulatedInterrupt):
-        run_pl(out, pf, data)
-    monkeypatch.delenv("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES")
+    stop_after(out, pf, data, monkeypatch, 2)
     s = load(out / "last.ckpt")
-    (out / f"last.rank0.slot{s.pop('slot')}.pt").rename(
-        out / f"last.rank0.{s['save_id']}.pt"
-    )
-    s.pop("save_count")
-    for f in out.glob("last.rank0.slot*.pt"):
-        f.unlink()
+    torch.save(s.pop("ranks")[0], out / f"last.rank0.{s['save_id']}.pt")
     torch.save(s, out / "last.ckpt")
     run_pl(out, pf, data)
-    ref = run_pl(tmp_path / "ref", pf, data)
-    assert log_lines(out) == log_lines(ref)
-    same_tensors(load(out / "last.ckpt")["model"], load(ref / "last.ckpt")["model"])
-    assert not list(out.glob("last.rank0.[0-9]*.pt"))
+    same_run(out, run_pl(tmp_path / "ref", pf, data))
+    assert not list(out.glob("last.rank*"))
 
 
 def test_resume_refuses_changed_windows(tmp_path, monkeypatch):

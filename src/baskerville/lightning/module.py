@@ -66,8 +66,8 @@ def sync_dataset_metrics(dm: metrics.DatasetMetrics, device) -> None:
             spec.count[g] = int(_all_reduce_sum(c).item())
 
 
-def rank_state_path(out_dir: str, rank: int, slot: int) -> str:
-    return f"{out_dir}/last.rank{rank}.slot{slot}.pt"
+def pending_state_path(out_dir: str, rank: int) -> str:
+    return f"{out_dir}/last.rank{rank}.pending.pt"
 
 
 def rng_state() -> dict:
@@ -719,17 +719,16 @@ class SeqNNModule(pl.LightningModule):
         ]
 
     def save_resume_checkpoint(self) -> None:
-        """Write out_dir/last.ckpt (rank 0) and each rank's own state (RNG, model
-        buffers, the epoch's partial train metrics and deviation-loss sums) to
-        last.rank{r}.slot{k}.pt, k alternating 0/1; the main file names the slot and
-        save_id. The slot written is never the one the current last.ckpt points to, and
-        files are written atomically, rank files first, so a crash leaves the previous
-        save loadable. Two fixed names per rank: a bucket sync that only uploads (the
-        Flyte runner) doesn't pile up one file per save. Collective: call on all ranks."""
+        """Write out_dir/last.ckpt: the model, optimizer, scheduler and loop state, plus
+        every rank's own state (RNG, model buffers, the epoch's partial train metrics,
+        deviation-loss sums, dataset batch counts) under "ranks". One file, written
+        atomically by rank 0, so any copy of it is a complete save: an upload-only sync
+        that uploads files once they have settled (the Flyte runner) can't pair a
+        last.ckpt with rank files of another save. Each rank first writes its state to
+        last.rank{r}.pending.pt, which rank 0 reads and the rank then deletes.
+        Collective: call on all ranks."""
         save_id = f"{self._global_step}-{int(self._epoch_done)}"
         rank = self.global_rank
-        self._save_count = getattr(self, "_save_count", 0) + 1
-        slot = self._save_count % 2
         local = {
             "save_id": save_id,
             "rng": rng_state(),
@@ -740,9 +739,9 @@ class SeqNNModule(pl.LightningModule):
             "dev_sums": [float(v) for v in self._dev_sums[:2]] + [self._dev_sums[2]],
             "dataset_batches": list(self._dataset_batches),
         }
-        local_path = rank_state_path(self.out_dir, rank, slot)
-        torch.save(local, f"{local_path}.tmp")
-        os.replace(f"{local_path}.tmp", local_path)
+        pending = pending_state_path(self.out_dir, rank)
+        torch.save(local, f"{pending}.tmp")
+        os.replace(f"{pending}.tmp", pending)
         # tests: simulate a pod kill in the k-th save, after the rank files, before last.ckpt
         mid = os.environ.get("BASKERVILLE_PL_TEST_KILL_MID_SAVE")
         if mid:
@@ -751,11 +750,20 @@ class SeqNNModule(pl.LightningModule):
                 raise SimulatedInterrupt(f"killed during save {save_id}")
         self.trainer.strategy.barrier()
         if self.trainer.is_global_zero:
+            world = self.trainer.world_size
+            ranks = [
+                torch.load(
+                    pending_state_path(self.out_dir, r),
+                    map_location="cpu",
+                    weights_only=False,
+                )
+                for r in range(world)
+            ]
+            if any(x["save_id"] != save_id for x in ranks):
+                raise RuntimeError(f"rank states of different saves in {self.out_dir}")
             state = {
-                "format": "baskerville-lightning-v1",
+                "format": "baskerville-lightning-v2",
                 "save_id": save_id,
-                "slot": slot,
-                "save_count": self._save_count,
                 "model": self.model.state_dict(),
                 "optimizer": self._raw_optimizer().state_dict(),
                 "scheduler": None
@@ -769,19 +777,20 @@ class SeqNNModule(pl.LightningModule):
                 "unimproved": self.unimproved,
                 "saved_best_files": list(self.saved_best_files),
                 "last_epoch": self.last_epoch,
-                "world_size": self.trainer.world_size,
+                "world_size": world,
                 "batch_size": self.batch_size,
                 "seed": self.seed,
                 "train_windows_digest": self._train_windows_digests(),
+                "ranks": ranks,
             }
             path = f"{self.out_dir}/last.ckpt"
             torch.save(state, f"{path}.tmp")
             os.replace(f"{path}.tmp", path)
         self.trainer.strategy.barrier()
-        # drop this rank's files from the per-save naming (c698392 and earlier)
+        # this rank's pending file, and its files from earlier formats (per-save names,
+        # c698392 and earlier; rotating slots, d4a3c5a)
         for f in os.listdir(self.out_dir):
-            m = re.fullmatch(rf"last\.rank{rank}\.(.+)\.pt", f)
-            if m and not m.group(1).startswith("slot"):
+            if re.fullmatch(rf"last\.rank{rank}\.(.+)\.pt", f):
                 os.remove(os.path.join(self.out_dir, f))
         # tests: simulate a pod kill right after the k-th save of this process
         stop = os.environ.get("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES")
@@ -798,7 +807,8 @@ class SeqNNModule(pl.LightningModule):
             if self.trainer.is_global_zero:
                 truncate_logs(self.out_dir, 0)
             return
-        s = torch.load(path, map_location="cpu", weights_only=False)
+        # on the device: rank states (metric states, buffers) go back where they were
+        s = torch.load(path, map_location=self.device, weights_only=False)
         world = self.trainer.world_size
         if s["world_size"] != world and not self.allow_world_size_change:
             raise ValueError(
@@ -821,22 +831,25 @@ class SeqNNModule(pl.LightningModule):
         self.saved_best_files = list(s["saved_best_files"])
         self.last_epoch = s["last_epoch"]
         self._global_step = s["global_step"]
-        self._save_count = s.get("save_count", 0)
-        if "slot" in s:
-            local_path = rank_state_path(self.out_dir, self.global_rank, s["slot"])
-        else:  # per-save naming (c698392 and earlier)
-            local_path = f"{self.out_dir}/last.rank{self.global_rank}.{s['save_id']}.pt"
         local = None
         if s["world_size"] == world:
-            if not os.path.exists(local_path):
-                raise FileNotFoundError(
-                    f"{local_path} (rank state of {path}) is missing"
+            if "ranks" in s:
+                local = s["ranks"][self.global_rank]
+            else:  # per-save rank files (c698392 and earlier)
+                local_path = (
+                    f"{self.out_dir}/last.rank{self.global_rank}.{s['save_id']}.pt"
                 )
-            local = torch.load(local_path, map_location=self.device, weights_only=False)
+                if not os.path.exists(local_path):
+                    raise FileNotFoundError(
+                        f"{local_path} (rank state of {path}) is missing"
+                    )
+                local = torch.load(
+                    local_path, map_location=self.device, weights_only=False
+                )
             if local["save_id"] != s["save_id"]:
                 raise ValueError(
-                    f"{local_path} holds save {local['save_id']}, but {path} is save "
-                    f"{s['save_id']}"
+                    f"rank {self.global_rank} state is save {local['save_id']}, but "
+                    f"{path} is save {s['save_id']}"
                 )
         elif not s["epoch_done"]:
             raise ValueError(

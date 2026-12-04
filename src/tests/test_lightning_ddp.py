@@ -103,17 +103,43 @@ def test_ddp_resume_is_exact(tmp_path, stop_after):
     env = {"BASKERVILLE_PL_TEST_STOP_AFTER_SAVES": str(stop_after)}
     r = run_ddp(out, pf, data, env_extra=env, check=False)
     assert r.returncode != 0 and "SimulatedInterrupt" in r.stderr
-    names = {f.name for f in out.glob("last.rank*.pt")}
-    assert {n.split(".")[1] for n in names} == {"rank0", "rank1"}
-    assert all(n.split(".")[2] in ("slot0", "slot1") for n in names)
+    assert not list(out.glob("last.rank*"))  # the killed run's state is in last.ckpt
     run_ddp(out, pf, data)
     assert log_lines(out) == log_lines(ref)
     a, b = load(out / "last.ckpt"), load(ref / "last.ckpt")
     same_tensors(a["model"], b["model"])
     same_optimizer(a["optimizer"], b["optimizer"])
     same_tensors(load(out / "model_best.pth"), load(ref / "model_best.pth"))
-    # at most two state files per rank, however many saves (the bucket sync only uploads)
-    assert len(list(ref.glob("last.rank*.pt"))) == 4
+    # both ranks' state inside last.ckpt, no rank files (the bucket sync only uploads)
+    assert len(load(ref / "last.ckpt")["ranks"]) == 2 and not list(
+        ref.glob("last.rank*")
+    )
+
+
+@pytest.mark.parametrize("k", [2, 3])
+def test_ddp_kill_mid_save(tmp_path, k):
+    """(checker, 2026-12-04) 2 ranks, a save every step, killed inside save k (after
+    the pending rank files, before last.ckpt): the resumed run equals an uninterrupted one."""
+    p = ddp_params(checkpoint_every_steps=1)
+    data = H.make_data(tmp_path / "data")
+    pf = H.write_params(tmp_path, p, "p")
+    out, ref = tmp_path / "out", tmp_path / "ref"
+    r = run_ddp(
+        out,
+        pf,
+        data,
+        env_extra={"BASKERVILLE_PL_TEST_KILL_MID_SAVE": str(k)},
+        check=False,
+    )
+    assert r.returncode != 0 and "killed during save" in r.stderr
+    run_ddp(out, pf, data)
+    run_ddp(ref, pf, data)
+    assert log_lines(out) == log_lines(ref)
+    a, b = load(out / "last.ckpt"), load(ref / "last.ckpt")
+    same_tensors(a["model"], b["model"])
+    same_optimizer(a["optimizer"], b["optimizer"])
+    same_tensors(load(out / "model_best.pth"), load(ref / "model_best.pth"))
+    assert not list(out.glob("last.rank*"))
 
 
 def test_uneven_validation_shards_equal_one_process(tmp_path):

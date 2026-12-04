@@ -66,6 +66,10 @@ def sync_dataset_metrics(dm: metrics.DatasetMetrics, device) -> None:
             spec.count[g] = int(_all_reduce_sum(c).item())
 
 
+def rank_state_path(out_dir: str, rank: int, slot: int) -> str:
+    return f"{out_dir}/last.rank{rank}.slot{slot}.pt"
+
+
 def rng_state() -> dict:
     return {
         "torch": torch.get_rng_state(),
@@ -81,6 +85,32 @@ def set_rng_state(state: dict) -> None:
         torch.cuda.set_rng_state(state["cuda"].cpu())
     np.random.set_state(state["numpy"])
     random.setstate(state["python"])
+
+
+def truncate_epoch_log(path: str, limit: int) -> None:
+    """Keep only the blocks of log.txt for epochs < limit (a block is an "Epoch k - ..."
+    header and the lines after it): a pod killed after an epoch's log lines but before
+    its checkpoint reruns that epoch and would log it twice."""
+    if not os.path.exists(path):
+        return
+    with open(path) as f:
+        lines = f.readlines()
+    keep = []
+    for line in lines:
+        m = re.match(r"Epoch (\d+) - ", line)
+        if m and int(m.group(1)) >= limit:
+            break
+        keep.append(line)
+    if len(keep) < len(lines):
+        with open(path, "w") as f:
+            f.writelines(keep)
+
+
+def truncate_logs(out_dir: str, limit: int) -> None:
+    """Drop what was logged for epochs >= limit (log.txt, metrics.tsv, deviation_loss.tsv)."""
+    truncate_epoch_log(f"{out_dir}/log.txt", limit)
+    truncate_log(f"{out_dir}/metrics.tsv", "epoch", limit)
+    truncate_log(f"{out_dir}/deviation_loss.tsv", "epoch", limit)
 
 
 def truncate_log(path: str, column: str, limit: int) -> None:
@@ -691,11 +721,15 @@ class SeqNNModule(pl.LightningModule):
     def save_resume_checkpoint(self) -> None:
         """Write out_dir/last.ckpt (rank 0) and each rank's own state (RNG, model
         buffers, the epoch's partial train metrics and deviation-loss sums) to
-        last.rank{r}.{save_id}.pt; the main file names the save_id. Files are written
-        atomically, rank files first, so a crash leaves the previous save loadable.
-        Collective: call on all ranks."""
+        last.rank{r}.slot{k}.pt, k alternating 0/1; the main file names the slot and
+        save_id. The slot written is never the one the current last.ckpt points to, and
+        files are written atomically, rank files first, so a crash leaves the previous
+        save loadable. Two fixed names per rank: a bucket sync that only uploads (the
+        Flyte runner) doesn't pile up one file per save. Collective: call on all ranks."""
         save_id = f"{self._global_step}-{int(self._epoch_done)}"
         rank = self.global_rank
+        self._save_count = getattr(self, "_save_count", 0) + 1
+        slot = self._save_count % 2
         local = {
             "save_id": save_id,
             "rng": rng_state(),
@@ -706,14 +740,22 @@ class SeqNNModule(pl.LightningModule):
             "dev_sums": [float(v) for v in self._dev_sums[:2]] + [self._dev_sums[2]],
             "dataset_batches": list(self._dataset_batches),
         }
-        local_path = f"{self.out_dir}/last.rank{rank}.{save_id}.pt"
+        local_path = rank_state_path(self.out_dir, rank, slot)
         torch.save(local, f"{local_path}.tmp")
         os.replace(f"{local_path}.tmp", local_path)
+        # tests: simulate a pod kill in the k-th save, after the rank files, before last.ckpt
+        mid = os.environ.get("BASKERVILLE_PL_TEST_KILL_MID_SAVE")
+        if mid:
+            self._test_mid_saves = getattr(self, "_test_mid_saves", 0) + 1
+            if self._test_mid_saves == int(mid):
+                raise SimulatedInterrupt(f"killed during save {save_id}")
         self.trainer.strategy.barrier()
         if self.trainer.is_global_zero:
             state = {
                 "format": "baskerville-lightning-v1",
                 "save_id": save_id,
+                "slot": slot,
+                "save_count": self._save_count,
                 "model": self.model.state_dict(),
                 "optimizer": self._raw_optimizer().state_dict(),
                 "scheduler": None
@@ -736,10 +778,10 @@ class SeqNNModule(pl.LightningModule):
             torch.save(state, f"{path}.tmp")
             os.replace(f"{path}.tmp", path)
         self.trainer.strategy.barrier()
-        # drop this rank's files of older saves
+        # drop this rank's files from the per-save naming (c698392 and earlier)
         for f in os.listdir(self.out_dir):
             m = re.fullmatch(rf"last\.rank{rank}\.(.+)\.pt", f)
-            if m and m.group(1) != save_id:
+            if m and not m.group(1).startswith("slot"):
                 os.remove(os.path.join(self.out_dir, f))
         # tests: simulate a pod kill right after the k-th save of this process
         stop = os.environ.get("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES")
@@ -752,6 +794,9 @@ class SeqNNModule(pl.LightningModule):
         self._start_epoch = 0
         path = f"{self.out_dir}/last.ckpt"
         if not os.path.exists(path):
+            # a run killed before its first checkpoint starts over
+            if self.trainer.is_global_zero:
+                truncate_logs(self.out_dir, 0)
             return
         s = torch.load(path, map_location="cpu", weights_only=False)
         world = self.trainer.world_size
@@ -776,7 +821,11 @@ class SeqNNModule(pl.LightningModule):
         self.saved_best_files = list(s["saved_best_files"])
         self.last_epoch = s["last_epoch"]
         self._global_step = s["global_step"]
-        local_path = f"{self.out_dir}/last.rank{self.global_rank}.{s['save_id']}.pt"
+        self._save_count = s.get("save_count", 0)
+        if "slot" in s:
+            local_path = rank_state_path(self.out_dir, self.global_rank, s["slot"])
+        else:  # per-save naming (c698392 and earlier)
+            local_path = f"{self.out_dir}/last.rank{self.global_rank}.{s['save_id']}.pt"
         local = None
         if s["world_size"] == world:
             if not os.path.exists(local_path):
@@ -784,6 +833,11 @@ class SeqNNModule(pl.LightningModule):
                     f"{local_path} (rank state of {path}) is missing"
                 )
             local = torch.load(local_path, map_location=self.device, weights_only=False)
+            if local["save_id"] != s["save_id"]:
+                raise ValueError(
+                    f"{local_path} holds save {local['save_id']}, but {path} is save "
+                    f"{s['save_id']}"
+                )
         elif not s["epoch_done"]:
             raise ValueError(
                 "a mid-epoch checkpoint can't resume on a different world size"
@@ -819,10 +873,7 @@ class SeqNNModule(pl.LightningModule):
             print("warning: RNG states not restored (world size changed)")
         if self.trainer.is_global_zero:
             # drop rows written after the checkpoint (a preempted epoch reruns)
-            truncate_log(f"{self.out_dir}/metrics.tsv", "epoch", self._start_epoch)
-            truncate_log(
-                f"{self.out_dir}/deviation_loss.tsv", "epoch", self._start_epoch
-            )
+            truncate_logs(self.out_dir, self._start_epoch)
             print(
                 f"resumed from {path}: epoch {self._start_epoch}"
                 + (f", step {self._pending[1]} of it" if self._pending else "")

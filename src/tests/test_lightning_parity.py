@@ -187,7 +187,85 @@ def test_resume_is_exact(tmp_path, monkeypatch, stop_after, label):
     a, b = load(out / "last.ckpt"), load(ref / "last.ckpt")
     same_tensors(a["model"], b["model"])
     same_optimizer(a["optimizer"], b["optimizer"])
-    assert len(list(out.glob("last.rank0.*.pt"))) == 1
+    # two fixed slots per rank, whatever the number of saves
+    assert {f.name for f in out.glob("last.rank*.pt")} <= {
+        "last.rank0.slot0.pt",
+        "last.rank0.slot1.pt",
+    }
+    assert {f.name for f in ref.glob("last.rank*.pt")} == {
+        "last.rank0.slot0.pt",
+        "last.rank0.slot1.pt",
+    }
+
+
+@pytest.mark.parametrize("kill_in_save", [1, 2, 3])
+def test_kill_during_a_save_resumes_from_the_previous_one(
+    tmp_path, monkeypatch, kill_in_save
+):
+    """A kill after the rank file is written but before last.ckpt: the new slot holds a
+    save last.ckpt doesn't name; resume uses the previous save (or starts over, for the
+    first save) and the run ends exactly as an uninterrupted one."""
+    p = H.schedule_free(H.params(epochs=3))
+    p["train"]["checkpoint_every_steps"] = 3
+    data = H.make_data(tmp_path / "data")
+    pf = H.write_params(tmp_path, p, "p")
+    out = tmp_path / "out"
+    monkeypatch.setenv("BASKERVILLE_PL_TEST_KILL_MID_SAVE", str(kill_in_save))
+    with pytest.raises(SimulatedInterrupt, match="killed during save"):
+        run_pl(out, pf, data)
+    monkeypatch.delenv("BASKERVILLE_PL_TEST_KILL_MID_SAVE")
+    if kill_in_save == 1:
+        assert not (out / "last.ckpt").exists()
+    run_pl(out, pf, data)
+    ref = run_pl(tmp_path / "ref", pf, data)
+    assert log_lines(out) == log_lines(ref)
+    a, b = load(out / "last.ckpt"), load(ref / "last.ckpt")
+    same_tensors(a["model"], b["model"])
+    same_optimizer(a["optimizer"], b["optimizer"])
+
+
+def test_resume_refuses_a_rank_file_of_another_save(tmp_path, monkeypatch):
+    p = H.params(epochs=3)
+    p["train"]["checkpoint_every_steps"] = 3
+    data = H.make_data(tmp_path / "data")
+    pf = H.write_params(tmp_path, p, "p")
+    out = tmp_path / "out"
+    monkeypatch.setenv("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES", "2")
+    with pytest.raises(SimulatedInterrupt):
+        run_pl(out, pf, data)
+    monkeypatch.delenv("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES")
+    slot = load(out / "last.ckpt")["slot"]
+    other = out / f"last.rank0.slot{1 - slot}.pt"
+    (out / f"last.rank0.slot{slot}.pt").write_bytes(other.read_bytes())
+    with pytest.raises(ValueError, match="holds save"):
+        run_pl(out, pf, data)
+
+
+def test_resume_of_a_per_save_named_checkpoint(tmp_path, monkeypatch):
+    """Checkpoints from c698392 and earlier (last.rank{r}.{save_id}.pt, no slot in
+    last.ckpt) still resume exactly; the old-style file is then removed."""
+    p = H.schedule_free(H.params(epochs=3))
+    p["train"]["checkpoint_every_steps"] = 3
+    data = H.make_data(tmp_path / "data")
+    pf = H.write_params(tmp_path, p, "p")
+    out = tmp_path / "out"
+    monkeypatch.setenv("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES", "2")
+    with pytest.raises(SimulatedInterrupt):
+        run_pl(out, pf, data)
+    monkeypatch.delenv("BASKERVILLE_PL_TEST_STOP_AFTER_SAVES")
+    s = load(out / "last.ckpt")
+    (out / f"last.rank0.slot{s.pop('slot')}.pt").rename(
+        out / f"last.rank0.{s['save_id']}.pt"
+    )
+    s.pop("save_count")
+    for f in out.glob("last.rank0.slot*.pt"):
+        f.unlink()
+    torch.save(s, out / "last.ckpt")
+    run_pl(out, pf, data)
+    ref = run_pl(tmp_path / "ref", pf, data)
+    assert log_lines(out) == log_lines(ref)
+    same_tensors(load(out / "last.ckpt")["model"], load(ref / "last.ckpt")["model"])
+    assert not list(out.glob("last.rank0.[0-9]*.pt"))
 
 
 def test_resume_refuses_changed_windows(tmp_path, monkeypatch):

@@ -103,13 +103,17 @@ def test_ddp_resume_is_exact(tmp_path, stop_after):
     env = {"BASKERVILLE_PL_TEST_STOP_AFTER_SAVES": str(stop_after)}
     r = run_ddp(out, pf, data, env_extra=env, check=False)
     assert r.returncode != 0 and "SimulatedInterrupt" in r.stderr
-    assert len(list(out.glob("last.rank*.pt"))) == 2
+    names = {f.name for f in out.glob("last.rank*.pt")}
+    assert {n.split(".")[1] for n in names} == {"rank0", "rank1"}
+    assert all(n.split(".")[2] in ("slot0", "slot1") for n in names)
     run_ddp(out, pf, data)
     assert log_lines(out) == log_lines(ref)
     a, b = load(out / "last.ckpt"), load(ref / "last.ckpt")
     same_tensors(a["model"], b["model"])
     same_optimizer(a["optimizer"], b["optimizer"])
     same_tensors(load(out / "model_best.pth"), load(ref / "model_best.pth"))
+    # at most two state files per rank, however many saves (the bucket sync only uploads)
+    assert len(list(ref.glob("last.rank*.pt"))) == 4
 
 
 def test_uneven_validation_shards_equal_one_process(tmp_path):

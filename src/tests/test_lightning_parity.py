@@ -417,3 +417,34 @@ def test_multi_device_needs_lr_rule(tmp_path):
     pf = H.write_params(tmp_path, H.params(), "p")
     with pytest.raises(SystemExit):
         run_pl(tmp_path / "out", pf, data, extra=("--devices", "2"))
+
+
+def test_loader_out_of_order_trains_every_batch(tmp_path):
+    """train.loader_in_order false (2 workers): the loader is built unordered, the run
+    completes, and each epoch still trains on every batch (same step count as in order)."""
+    seen = []
+    orig = torch.utils.data.DataLoader.__init__
+
+    def spy(self, *a, **kw):
+        seen.append(kw.get("in_order", True))
+        orig(self, *a, **kw)
+
+    data = H.make_data(tmp_path / "data")
+    runs = {}
+    for flag in (True, False):
+        p = H.schedule_free(H.params(epochs=2))
+        p["train"]["num_workers"] = 2
+        p["train"]["loader_in_order"] = flag
+        pf = H.write_params(tmp_path, p, f"p{flag}")
+        seen.clear()
+        torch.utils.data.DataLoader.__init__ = spy
+        try:
+            out = run_pl(tmp_path / f"o{flag}", pf, data)
+        finally:
+            torch.utils.data.DataLoader.__init__ = orig
+        assert (out / "COMPLETE").exists()
+        assert (False in seen) == (not flag)
+        runs[flag] = load(out / "last.ckpt")
+    for key in ("global_step", "position"):
+        a, b = runs[True].get(key), runs[False].get(key)
+        assert a == b, (key, a, b)

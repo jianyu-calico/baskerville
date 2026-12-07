@@ -339,6 +339,13 @@ class SeqNNModule(pl.LightningModule):
         if self._pending is not None:
             self.train_sampler.resume(self._pending[0], self._pending[1])
         persistent = self.p.get("persistent_workers", True) and self.num_workers > 0
+        # train.loader_in_order false: workers hand over batches as they finish instead of
+        # in sampler order. A slow window then no longer stalls the queue (~1.4x loader
+        # throughput on full Cerberus, analysis 2026-12-07_cerberus-data-io), but the batch
+        # order depends on timing: each epoch still sees every batch once, a resumed run
+        # sees the same remaining batches, and neither run's order is reproducible.
+        in_order = bool(self.p.get("loader_in_order", True))
+        extra = {"in_order": False} if (not in_order and self.num_workers > 0) else {}
         # own generator: creating iterators must not draw from the global RNG
         self._train_loader = torch.utils.data.DataLoader(
             multi,
@@ -348,6 +355,7 @@ class SeqNNModule(pl.LightningModule):
             persistent_workers=persistent,
             collate_fn=science.collate_multi,
             generator=torch.Generator(),
+            **extra,
         )
         return self._train_loader
 

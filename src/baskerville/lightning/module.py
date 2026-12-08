@@ -15,6 +15,7 @@ the unwrapped model, so uneven shards cause no DDP collective mismatch.
 from __future__ import annotations
 
 import datetime
+import functools
 import gc
 import json
 import math
@@ -33,6 +34,17 @@ from baskerville.lightning import science
 from baskerville.lightning.data import GlobalBatchSampler, ShardedEvalSampler
 from baskerville.types import BatchData
 
+
+
+def blosc_worker_init(nthreads: int, _worker_id: int) -> None:
+    """DataLoader worker init: let blosc decode with ``nthreads`` threads. numcodecs'
+    default (use_threads None) uses blosc threads only on the main thread, and zarr 3
+    decodes in a worker thread (asyncio.to_thread), so decoding is single-threaded
+    without this (analysis 2026-12-07_cerberus-data-io, step 1)."""
+    import numcodecs.blosc
+
+    numcodecs.blosc.use_threads = True
+    numcodecs.blosc.set_nthreads(nthreads)
 
 class SimulatedInterrupt(RuntimeError):
     """Raised by the BASKERVILLE_PL_TEST_STOP_AFTER_SAVES test hook."""
@@ -322,7 +334,15 @@ class SeqNNModule(pl.LightningModule):
             persistent_workers=False,
             collate_fn=BatchData.collate,
             generator=torch.Generator(),
+            **self._worker_init(self.num_eval_workers),
         )
+
+    def _worker_init(self, workers: int) -> dict:
+        """DataLoader kwargs for train.blosc_threads (default unset: numcodecs as is)."""
+        n = self.p.get("blosc_threads")
+        if not n or workers == 0:
+            return {}
+        return {"worker_init_fn": functools.partial(blosc_worker_init, int(n))}
 
     def train_dataloader(self):
         multi = dataset.MultiDataset(self.train_data)
@@ -346,6 +366,7 @@ class SeqNNModule(pl.LightningModule):
         # sees the same remaining batches, and neither run's order is reproducible.
         in_order = bool(self.p.get("loader_in_order", True))
         extra = {"in_order": False} if (not in_order and self.num_workers > 0) else {}
+        extra.update(self._worker_init(self.num_workers))
         # own generator: creating iterators must not draw from the global RNG
         self._train_loader = torch.utils.data.DataLoader(
             multi,

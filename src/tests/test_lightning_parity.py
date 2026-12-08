@@ -448,3 +448,31 @@ def test_loader_out_of_order_trains_every_batch(tmp_path):
     for key in ("global_step", "position"):
         a, b = runs[True].get(key), runs[False].get(key)
         assert a == b, (key, a, b)
+
+
+def test_blosc_threads_worker_init(tmp_path):
+    """train.blosc_threads: workers get the init (numcodecs use_threads True, n threads);
+    the run completes and equals the run without it (decoding threads don't change data)."""
+    import numcodecs.blosc as nb
+
+    from baskerville.lightning.module import blosc_worker_init
+
+    before = (nb.use_threads, nb.get_nthreads())
+    try:
+        blosc_worker_init(3, 0)
+        assert nb.use_threads is True and nb.get_nthreads() == 3
+    finally:
+        nb.use_threads = before[0]
+        nb.set_nthreads(before[1])
+
+    data = H.make_data(tmp_path / "data")
+    outs = {}
+    for n in (None, 2):
+        p = H.schedule_free(H.params(epochs=2))
+        p["train"]["num_workers"] = 2
+        if n:
+            p["train"]["blosc_threads"] = n
+        pf = H.write_params(tmp_path, p, f"b{n}")
+        outs[n] = run_pl(tmp_path / f"b{n}", pf, data)
+    assert log_lines(outs[None]) == log_lines(outs[2])
+    same_tensors(load(outs[None] / "model_best.pth"), load(outs[2] / "model_best.pth"))

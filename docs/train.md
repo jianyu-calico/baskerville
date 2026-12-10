@@ -119,6 +119,37 @@ H3K9me3 tracks get 0.1 here and every other ChIP track 0.2, each multiplying wha
 
 The loss is a weighted mean over tracks, so only the ratios matter: scaling every weight by a constant leaves training unchanged, and `global_clipnorm` keeps its meaning across weightings. The resolved weights are printed at startup, with a warning for any rule whose selector matched nothing. The `mlm` loss scores nucleotides rather than tracks and rejects both keys.
 
+### Positional split weights
+
+`"loss": "poisson_tree"` is position-weighted Poisson decomposed over the binary tree of positional splits: the window total, then each 2^k-bin block divided into halves, k = 1 … log2(L). Each level of splits gets its own weight:
+
+```
+c_k = min(1, (2^k / split_knee)^−split_exp)
+```
+
+- `split_exp` (default 0): the weight falls by 2^−split_exp per doubling of block size. 0 weights every level 1, which is `poisson_mn` up to a constant.
+- `split_knee` (bins, a power of two; default 1): blocks up to this size keep weight 1.
+- `total_weight`: the weight on the window total, set apart from the curve.
+
+The sequence length must be a power of two. Only ratios between weights matter.
+
+### Cross-track specificity term
+
+`qmap_weight` (λ; one value, or a list with one per dataset; default 0) adds a term on the spec metric's groups, computed on quantile-mapped strand sums. With a, b the group-centered mapped prediction and target, `qmap_form` picks the term:
+
+- `mse` (default): (a − b)².
+- `dot`: (a − b)² − a², whose gradient −2b pushes toward the target's deviation and leaves magnitude to the main loss.
+- `proj`: |b|(1 − cos(a, b)) per track over the batch, which rewards direction only.
+- `mn`: a multinomial across the group's tracks at each position, on uncentered mapped values.
+
+The term's scale depends on the form and the track set, so set λ by its push: the ratio of its gradient at the trunk output to the main loss's. `hound_qmap_calibrate` measures that ratio R on train batches of a model trained without the term, and prints λ = push / median R per dataset (`--push`, default 0.1) as a params snippet:
+
+```
+hound_qmap_calibrate [--form proj] [--fold 0] params.json model_best.pth data_dir [data_dir ...]
+```
+
+It reads the main loss, `qmap_form`, and `spec_group_min` from `params.json`'s `train` section.
+
 ### Validation metrics and early stopping
 
 Each epoch, `log.txt` gets a summary line per dataset (`loss`, `r`, `r2`, `spec`), and `metrics.tsv` gets every metric as a long table with columns `epoch, split, dataset, group, metric, value`. Dataset-level rows have `group` = `all`.

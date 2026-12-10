@@ -23,7 +23,13 @@ from schedulefree import AdamWScheduleFree
 from torch.optim.lr_scheduler import LambdaLR, LinearLR, SequentialLR
 
 from baskerville import deviation_loss, loss_weights, metrics
-from baskerville.trainer import parse_loss, parse_stop_stat, parse_target_weights
+from baskerville.trainer import (
+    WEIGHTED_LOSSES,
+    parse_loss,
+    parse_stop_stat,
+    parse_target_weights,
+    per_dataset,
+)
 from baskerville.types import BatchData, ModelOutput
 
 __all__ = [
@@ -71,13 +77,38 @@ def parse_mix_dtype(value):
 
 def build_loss_fn(params: dict):
     """The coverage loss (copy of the Trainer.__init__ loss block)."""
+    if params.get("split_step") and "total_weight" in params:
+        raise ValueError("split_step sets the window-total weight; drop total_weight")
     return parse_loss(
         params.get("loss", "poisson").lower(),
         params.get("spec_weight", 1),
         params.get("total_weight", 1),
         params.get("weight_range", 1),
         params.get("weight_exp", 1),
+        params.get("split_exp", 0),
+        params.get("split_knee", 1),
+        params.get("split_step", 0),
     )
+
+
+def build_qmap_fns(params: dict, train_data, device):
+    """(qmap_weight per dataset, QmapCrossTrackLoss per dataset or None) for the
+    cross-track term (copy of the Trainer.__init__ qmap block)."""
+    weights = per_dataset(params.get("qmap_weight", 0), len(train_data), "qmap_weight")
+    if not any(w > 0 for w in weights):
+        return weights, None
+    fns = [
+        metrics.QmapCrossTrackLoss(
+            data.targets_df,
+            data.target_hist,
+            params.get("weight_range", 1),
+            params.get("weight_exp", 1),
+            params.get("spec_group_min", 20),
+            form=params.get("qmap_form", "mse"),
+        ).to(device)
+        for data in train_data
+    ]
+    return weights, fns
 
 
 def build_gene_loss_fn(params: dict):
@@ -142,6 +173,7 @@ def setup_loss_weights(train_data, config, loss: str, device, out_dir=None):
     config = config or {}
     if config.get("hook"):
         raise ValueError("loss_weights.hook is not supported by hound_train_pl v1")
+    lw_di = loss_weights.weighted_dataset(config, len(train_data))
     cws, sws, tgs, counts = [], [], [], []
     for di, ds in enumerate(train_data):
         cw = sw = tg = None
@@ -168,7 +200,7 @@ def setup_loss_weights(train_data, config, loss: str, device, out_dir=None):
                     ds.strand_pair,
                 )
                 tg = torch.tensor(groups, device=device)
-        if config.get("sample_weights"):
+        if config.get("sample_weights") and di == lw_di:
             raw = loss_weights.read_sample_weights(
                 config["sample_weights"], ds.seqs_bed
             )
@@ -178,8 +210,8 @@ def setup_loss_weights(train_data, config, loss: str, device, out_dir=None):
         sws.append(sw)
         tgs.append(tg)
     lw = LossWeights(cws, sws, tgs, counts)
-    if lw.any and loss != "poisson_mn":
-        raise ValueError(f"loss weights need the poisson_mn loss, not {loss}")
+    if lw.any and loss not in WEIGHTED_LOSSES:
+        raise ValueError(f"loss weights need one of {WEIGHTED_LOSSES}, not {loss}")
     return lw
 
 
@@ -292,6 +324,8 @@ def compute_loss(
     gene_weight: float = 1.0,
     bin_weights=None,
     sample_weights=None,
+    qmap_fn=None,
+    qmap_weight: float = 0.0,
     dev_module=None,
     dev_lambda: float = 0.0,
     unit_mask=None,
@@ -312,6 +346,8 @@ def compute_loss(
                 bin_weights=bin_weights,
                 sample_weights=sample_weights,
             )
+        if qmap_fn is not None and qmap_weight > 0:
+            cov_loss = cov_loss + qmap_weight * qmap_fn(yh.coverage, y)
         loss = loss + cov_loss * species_weight
         if dev_module is not None and unit_mask is not None:
             dev = dev_module(yh.coverage, y, unit_mask)

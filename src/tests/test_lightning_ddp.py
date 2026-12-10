@@ -203,3 +203,37 @@ def test_ddp_two_heads_and_model_best(tmp_path):
     m = SeqNN(p["model"])
     m.restore(str(out / "model_best.pth"))
     assert len(numbers(out)) == 2 * 2  # 2 epochs x 2 datasets
+
+
+def test_ddp_e022_tree_qmap_weights(tmp_path):
+    """E022 lin09's loss (poisson_tree split_step, qmap proj per dataset) on two
+    datasets with per-assay class + sample weights on dataset 0 only: 2 ranks of 1
+    equal 1 rank of 2 (global batch 2, BatchNorm-free), and dataset 1 is unweighted."""
+    d1 = H.qmap_data(tmp_path / "q1")
+    d2 = H.qmap_data(tmp_path / "q2")
+
+    def p(batch):
+        q = H.e022_tree(H.params(epochs=2, multi_gpu_lr_rule="none"), tmp_path, d1)
+        q["train"]["batch_size"] = batch
+        return H.no_batchnorm(q)
+
+    one = H.write_params(tmp_path, p(2), "one")
+    two = H.write_params(tmp_path, p(1), "two")
+    out1, out2 = tmp_path / "w1", tmp_path / "w2"
+    run_ddp(out1, one, d1, d2, devices=1)
+    run_ddp(out2, two, d1, d2, devices=2)
+    for out in (out1, out2):
+        assert (out / "COMPLETE").exists()
+        assert (out / "class_weights_ds0.tsv").exists()
+        assert not (out / "class_weights_ds1.tsv").exists()
+    a, b = load(out1 / "last.ckpt")["model"], load(out2 / "last.ckpt")["model"]
+    diffs = {
+        k: (a[k] - b[k]).abs().max().item() / (a[k].abs().max().item() + 1e-12)
+        for k in a
+    }
+    print("max relative weight differences:", max(diffs.values()))
+    assert max(diffs.values()) < 1e-2
+    n1, n2 = numbers(out1), numbers(out2)
+    assert len(n1) == len(n2) == 2 * 2
+    for e1, e2 in zip(n1, n2):
+        assert e1["valid_r2"] == pytest.approx(e2["valid_r2"], abs=5e-3)

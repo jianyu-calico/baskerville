@@ -22,6 +22,10 @@ Two inputs, both optional:
    - ``sample_weights``: TSV with header ``chrom start end weight``, keyed by the
      window coordinates in the dataset's ``sequences.bed``. Windows not listed get 1.
 
+With several data directories (e.g. hg38 and mm10), ``dataset`` (an index into the
+data directories) names the one these files are keyed to; it is required then, and the
+other datasets train unweighted.
+
 Weights are rescaled to mean 1 over the training set (class weights by bin counts
 over all training windows, overlaps counted as trained, separately within each track
 group, so each group keeps its share of the loss; sample weights over training
@@ -209,6 +213,29 @@ def read_class_intervals(
             raise ValueError(f"{bin_classes}: overlapping intervals on {chrom}")
         intervals[chrom] = (starts, ends, d["class"].map(index).to_numpy(np.int16))
     return intervals
+
+
+def weighted_dataset(config: dict | None, num_datasets: int) -> int | None:
+    """Index of the dataset that ``bin_classes`` / ``sample_weights`` apply to, or
+    None when neither is set. ``config["dataset"]`` is required with several
+    datasets, since the files are keyed to one genome's windows."""
+    config = config or {}
+    if not (config.get("bin_classes") or config.get("sample_weights")):
+        return None
+    di = config.get("dataset")
+    if di is None:
+        if num_datasets > 1:
+            raise ValueError(
+                "loss_weights with several data directories need loss_weights.dataset, "
+                "the index of the data directory the weight files are keyed to"
+            )
+        return 0
+    if isinstance(di, bool) or not isinstance(di, int) or not 0 <= di < num_datasets:
+        raise ValueError(
+            f"loss_weights.dataset {di!r} is not a data directory index "
+            f"(0..{num_datasets - 1})"
+        )
+    return di
 
 
 def normalize_class_weights(weights: np.ndarray, bin_counts: np.ndarray) -> np.ndarray:

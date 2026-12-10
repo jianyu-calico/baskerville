@@ -380,6 +380,7 @@ class Trainer:
         self.hook = (
             hook if hook is not None else loss_weights.load_hook(config.get("hook"))
         )
+        lw_di = loss_weights.weighted_dataset(config, len(self.train_data))
         self.class_weights, self.sample_weights, self.track_groups = [], [], []
         self.class_bin_counts = []
         for di, ds in enumerate(self.train_data):
@@ -410,7 +411,7 @@ class Trainer:
                         ds.strand_pair,
                     )
                     tg = torch.tensor(groups, device=self.device)
-            if config.get("sample_weights"):
+            if config.get("sample_weights") and di == lw_di:
                 raw = loss_weights.read_sample_weights(
                     config["sample_weights"], ds.seqs_bed
                 )
@@ -420,8 +421,10 @@ class Trainer:
             self.sample_weights.append(sw)
             self.track_groups.append(tg)
         weighted = any(w is not None for w in self.class_weights + self.sample_weights)
-        if weighted and self.loss != "poisson_mn":
-            raise ValueError(f"loss weights need the poisson_mn loss, not {self.loss}")
+        if weighted and self.loss not in WEIGHTED_LOSSES:
+            raise ValueError(
+                f"loss weights need one of {WEIGHTED_LOSSES}, not {self.loss}"
+            )
         self._epoch = self._step = 0
         self._last_step = None
 
@@ -2124,6 +2127,10 @@ def _module_has_running_stats(module) -> bool:
         and getattr(m, "running_mean", None) is not None
         for m in module.modules()
     )
+
+
+# coverage losses that take output-loss bin_weights / sample_weights
+WEIGHTED_LOSSES = ("poisson_mn", "poisson_tree")
 
 
 def per_dataset(value, num_datasets: int, name: str) -> list:

@@ -105,6 +105,44 @@ def no_batchnorm(p):
     for key in ("head_human",):
         if key in p["model"]:
             p["model"][key]["norm_type"] = None
+    for head in p["model"].get("heads_cov", []):  # two_heads moves head_human here
+        head["norm_type"] = None
+    return p
+
+
+def qmap_data(root):
+    """make_data with one 3-track RNA description group (a pair, b, c) for the qmap
+    cross-track term (the assay column, used by the loss weights, is unchanged), and
+    target_hist written to the zarrs."""
+    from baskerville.dataset import write_target_hist
+
+    data = make_data(root)
+    targets = pd.read_csv(data / "targets.txt", sep="\t", index_col=0)
+    targets["description"] = ["RNA:a", "RNA:a", "RNA:b", "RNA:c"]
+    targets.to_csv(data / "targets.txt", sep="\t")
+    write_target_hist(str(data), processes=1)
+    return data
+
+
+def e022_tree(p, tmp_path, data, weighted=True):
+    """E022 lin09's loss on the toy model: poisson_tree with split_step 0.09 (knee 2
+    for 64 bins), qmap proj with one weight per dataset (two heads, as hg38 + mm10),
+    schedule-free; per-assay class + sample weights on dataset 0 only."""
+    schedule_free(p)
+    two_heads(p)
+    p["train"].pop("total_weight", None)
+    p["train"].update(
+        {
+            "loss": "poisson_tree",
+            "split_step": 0.09,
+            "split_knee": 2,
+            "qmap_form": "proj",
+            "qmap_weight": [0.057, 0.02772],
+            "spec_group_min": 2,
+        }
+    )
+    if weighted:
+        p["train"]["loss_weights"] = dict(group_weights(tmp_path, data), dataset=0)
     return p
 
 

@@ -129,6 +129,10 @@ def variant(name, tmp_path):
         dirs = [data, H.make_data(tmp_path / "data2")]
     elif name == "workers":
         p["train"]["num_workers"] = 2
+    elif name in ("tree_qmap", "tree_qmap_weighted"):
+        data = H.qmap_data(tmp_path / "q1")
+        dirs = [data, H.qmap_data(tmp_path / "q2")]
+        H.e022_tree(p, tmp_path, data, weighted=name == "tree_qmap_weighted")
     return p, dirs
 
 
@@ -141,6 +145,8 @@ VARIANTS = [
     "train_windows",
     "two_heads",
     "workers",
+    "tree_qmap",
+    "tree_qmap_weighted",
 ]
 
 

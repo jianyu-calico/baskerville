@@ -731,12 +731,23 @@ class PoissonTreeLoss(PoissonMultinomialLoss):
         self.split_knee = split_knee
         self.split_step = split_step
 
-    def forward(self, y_pred, y_true, target_weights=None):
+    def forward(
+        self, y_pred, y_true, target_weights=None, bin_weights=None, sample_weights=None
+    ):
+        """Args as PoissonMultinomialLoss.forward: bin_weights (B x L or B x T x L)
+        multiply the position weights before any pooling, sample_weights (B,) the
+        per-sequence loss; the normalizer (weights_sum) stays fixed. Without them the
+        computation is unchanged."""
         seq_len = y_true.shape[-1]
         factors = tree_factors(seq_len)
         self._setup_position_weights(seq_len, y_true.device)
-        y_true = y_true * self.position_weights
-        y_pred = y_pred * self.position_weights
+        weights = self.position_weights
+        if bin_weights is not None:
+            if bin_weights.dim() == 2:
+                bin_weights = bin_weights.unsqueeze(1)
+            weights = weights * bin_weights.float()
+        y_true = y_true * weights
+        y_pred = y_pred * weights
 
         sizes = list(itertools.accumulate(factors, operator.mul))
         c = split_profile(sizes, self.split_exp, self.split_knee, self.split_step)
@@ -751,7 +762,10 @@ class PoissonTreeLoss(PoissonMultinomialLoss):
             if level < len(factors):
                 y_true = y_true.unflatten(-1, (-1, factors[level])).sum(dim=-1)
                 y_pred = y_pred.unflatten(-1, (-1, factors[level])).sum(dim=-1)
-        return weighted_reduce(loss / self.weights_sum, target_weights, self.reduction)
+        loss = loss / self.weights_sum
+        if sample_weights is not None:
+            loss = loss * sample_weights.to(loss.dtype).unsqueeze(1)
+        return weighted_reduce(loss, target_weights, self.reduction)
 
 
 class DatasetMetrics:

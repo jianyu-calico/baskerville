@@ -211,6 +211,8 @@ class SeqNNModule(pl.LightningModule):
         self.__dict__["loss_gene_fn"] = science.build_gene_loss_fn(p)
         self.__dict__["train_model"] = train_model
         self.__dict__["dev_module"] = None
+        self.__dict__["qmap_fns"] = None  # built in setup() on the device
+        self.qmap_weight = [0] * self.num_datasets
 
         # training state saved in the resume checkpoint
         self.valid_best = -np.inf
@@ -247,6 +249,10 @@ class SeqNNModule(pl.LightningModule):
             p, self.train_data, device, out
         )
         self.__dict__["dev_module"] = dev_module
+        self.qmap_weight, qmap_fns = science.build_qmap_fns(p, self.train_data, device)
+        if qmap_fns is not None and p.get("compile", False):
+            qmap_fns = [torch.compile(fn, dynamic=False) for fn in qmap_fns]
+        self.__dict__["qmap_fns"] = qmap_fns
         self._init_metrics(device)
         world = self.trainer.world_size
         for di, ed in enumerate(self.eval_data):
@@ -458,6 +464,8 @@ class SeqNNModule(pl.LightningModule):
                 gene_weight=self.gene_weight,
                 bin_weights=bin_w,
                 sample_weights=sample_w,
+                qmap_fn=None if self.qmap_fns is None else self.qmap_fns[di],
+                qmap_weight=self.qmap_weight[di],
                 dev_module=self.dev_module,
                 dev_lambda=self.dev_lambda,
                 unit_mask=unit_mask,
@@ -573,6 +581,8 @@ class SeqNNModule(pl.LightningModule):
                         loss_gene_fn=self.loss_gene_fn,
                         target_weights_gene=self.gene_target_w[di],
                         gene_weight=self.gene_weight,
+                        qmap_fn=None if self.qmap_fns is None else self.qmap_fns[di],
+                        qmap_weight=self.qmap_weight[di],
                         device=self.device,
                     ).loss
                 self.valid_metrics[di].update(

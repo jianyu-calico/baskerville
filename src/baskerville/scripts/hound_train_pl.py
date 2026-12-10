@@ -64,21 +64,25 @@ def build_datasets(args, params, parser):
         unit_map = loss_weights.RegionClassMap.unit_map(
             dev["bin_classes"], dev.get("unit_classes", ["gene_var", "gene_const"])
         )
-    if (lw.get("bin_classes") or lw.get("sample_weights")) and len(args.data_dirs) > 1:
-        parser.error("loss_weights support a single data directory")
+    # one region-class BED / sequence-weight table is keyed to one genome's windows
+    try:
+        lw_di = loss_weights.weighted_dataset(lw, len(args.data_dirs))
+    except ValueError as e:
+        parser.error(str(e))
     class_map = None
     if lw.get("bin_classes"):
         class_map = loss_weights.RegionClassMap.from_files(
             lw["bin_classes"], lw["class_weights"], lw.get("default_class")
         )
     train_data, eval_data = [], []
-    for data_dir in args.data_dirs:
+    for di, data_dir in enumerate(args.data_dirs):
+        ds_class_map = class_map if di == lw_di else None
         train_data.append(
             dataset.SeqDataset(
                 data_dir,
                 split_label="train",
                 mode="train",
-                class_map=class_map,
+                class_map=ds_class_map,
                 unit_map=unit_map,
                 extra_crop_bp=extra_crop_bp,
                 extra_crop_bins=extra_crop_bins,

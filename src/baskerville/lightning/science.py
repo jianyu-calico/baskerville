@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 import torch
 from schedulefree import AdamWScheduleFree
-from torch.optim.lr_scheduler import LambdaLR, LinearLR, SequentialLR
+from torch.optim.lr_scheduler import LambdaLR, LinearLR, OneCycleLR, SequentialLR
 
 from baskerville import deviation_loss, loss_weights, metrics
 from baskerville.trainer import (
@@ -476,6 +476,8 @@ def make_scheduler(optimizer, params: dict, steps_per_epoch: int):
     schedule = params.get("schedule", "constant")
     if schedule == "free":
         return None
+    if schedule in ("onecycle", "lr_range"):
+        return _make_cycle_scheduler(optimizer, params, schedule, steps_per_epoch)
     warmup_steps = params.get("warmup_steps", 1)
     warmup = LinearLR(
         optimizer, start_factor=1e-6, end_factor=1.0, total_iters=warmup_steps
@@ -499,6 +501,49 @@ def make_scheduler(optimizer, params: dict, steps_per_epoch: int):
             optimizer, schedulers=[warmup, cosine], milestones=[warmup_steps]
         )
     raise ValueError(f"Scheduler {schedule} not recognized")
+
+
+# OneCycleLR keyword -> params key; the defaults are torch's
+ONECYCLE_KEYS = {
+    "pct_start": ("onecycle_pct_start", 0.3),
+    "anneal_strategy": ("onecycle_anneal_strategy", "cos"),
+    "div_factor": ("onecycle_div_factor", 25.0),
+    "final_div_factor": ("onecycle_final_div_factor", 1e4),
+    "three_phase": ("onecycle_three_phase", False),
+    "cycle_momentum": ("onecycle_cycle_momentum", True),
+    "base_momentum": ("onecycle_base_momentum", 0.85),
+    "max_momentum": ("onecycle_max_momentum", 0.95),
+}
+
+
+def _make_cycle_scheduler(optimizer, params: dict, schedule: str, steps_per_epoch: int):
+    """Opt-in schedules over a fixed budget of train_epochs_max * steps_per_epoch
+    optimizer steps (not in Trainer), each keeping the groups' lr_mult ratios:
+
+    onecycle: torch OneCycleLR, max_lr = each group's lr (learning_rate * lr_mult),
+      knobs from the onecycle_* keys. With cycle_momentum (default) it also cycles
+      beta1 of Adam/AdamW, overriding params["beta1"].
+    lr_range: LR range test, lr rising exponentially from learning_rate_min to
+      learning_rate_max (per group, times lr_mult) over the budget."""
+    if "warmup_steps" in params:
+        raise ValueError(f"warmup_steps has no effect with schedule {schedule}")
+    total = params.get("train_epochs_max", 10000) * steps_per_epoch
+    if schedule == "onecycle":
+        kw = {k: params.get(key, d) for k, (key, d) in ONECYCLE_KEYS.items()}
+        return OneCycleLR(
+            optimizer,
+            max_lr=[g["lr"] for g in optimizer.param_groups],
+            total_steps=total,
+            **kw,
+        )
+    lr, lr_min = learning_rates(params)
+    if total < 2 or not 0 < lr_min < lr:
+        raise ValueError("lr_range needs learning_rate_min < learning_rate_max, 2+ steps")
+
+    def range_factor(step):
+        return (lr_min / lr) ** (1 - min(step, total - 1) / (total - 1))
+
+    return LambdaLR(optimizer, lr_lambda=range_factor)
 
 
 def module_has_running_stats(module) -> bool:

@@ -205,7 +205,8 @@ class SeqNNModule(pl.LightningModule):
         loss_fn = science.build_loss_fn(p)
         train_model = self.model
         if p.get("compile", False):
-            train_model = torch.compile(self.model)
+            # compile_mode: torch.compile mode (e.g. "max-autotune-no-cudagraphs"); unset = default
+            train_model = torch.compile(self.model, mode=p.get("compile_mode"))
             loss_fn = torch.compile(loss_fn, dynamic=False)
         self.__dict__["loss_fn"] = loss_fn
         self.__dict__["loss_gene_fn"] = science.build_gene_loss_fn(p)

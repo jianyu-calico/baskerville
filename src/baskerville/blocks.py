@@ -15,6 +15,16 @@ from baskerville.deprecated.blocks import *
 from inspect import signature
 
 
+
+def channels_last_1d(x: Tensor) -> Tensor:
+    """(N, C, L) tensor with channels-last strides (stride 1 on C), the layout cuDNN's
+    bf16 implicit-GEMM convs use; a no-op when x already has it. Conv outputs keep the
+    input's layout, so after the first conv the following convs need no copy."""
+    if x.stride(1) == 1:
+        return x
+    return x.transpose(1, 2).contiguous().transpose(1, 2)
+
+
 class ConvDNA(nn.Module):
     """Initial convolutional layer for DNA sequences.
 
@@ -42,10 +52,12 @@ class ConvDNA(nn.Module):
         dropout=0,
         num_species=2,
         grad_checkpoint=False,
+        channels_last=False,
     ):
         super().__init__()
         self.residual = residual
         self.grad_checkpoint = grad_checkpoint
+        self.channels_last = channels_last
         self.conv = nn.Conv1d(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -70,6 +82,8 @@ class ConvDNA(nn.Module):
         self.pool = nn.MaxPool1d(kernel_size=pool_size, padding=0, ceil_mode=True)
 
     def forward(self, x, di=None):
+        if self.channels_last:
+            x = channels_last_1d(x)
         if self.grad_checkpoint:
             x = checkpoint(self.conv, x, use_reentrant=False)
         else:
@@ -123,10 +137,12 @@ class ConvBlock(nn.Module):
         dropout=0,
         num_species=2,
         conv_bias=False,
+        channels_last=False,
     ):
         super().__init__()
         self.residual = residual
         self.return_initial = return_initial
+        self.channels_last = channels_last
         self.residual_pad = residual_pad
         self.norm = Norm(norm_type, in_dim=in_channels, num_species=num_species)
         self.act = Activation(act_func)
@@ -165,6 +181,8 @@ class ConvBlock(nn.Module):
             xi = nn.functional.pad(x, (0, 0, 0, self.pad, 0, 0), "constant", 0)
         x = self.norm(x, di)
         x = self.act(x)
+        if self.channels_last:
+            x = channels_last_1d(x)
         x = self.conv(x)
         if self.residual_pad:
             x = torch.add(xi, x)
@@ -198,6 +216,7 @@ class MBConvBlock(nn.Module):
         channels (int): Number of input/output channels.
         expand (float): Expansion factor for the inner width.
         kernel_size (int): Depthwise convolution kernel width.
+        conv_impl (str): "native" (nn.Conv1d) or "shift" (depthwise_conv1d_shift in layers.py).
         gated (bool): Add a SwiGLU-style gate branch to the expansion.
         norm_type (str): Channels-last normalization ('rms' or 'layer').
         act_func (str): Name of the activation function.
@@ -217,8 +236,12 @@ class MBConvBlock(nn.Module):
         dropout=0,
         layer_scale=1e-6,
         num_species=2,
+        conv_impl="native",
     ):
         super().__init__()
+        if conv_impl not in ("native", "shift"):
+            raise ValueError(f"conv_impl must be 'native' or 'shift'; got {conv_impl!r}")
+        self.conv_impl = conv_impl
         if norm_type not in {"rms", "layer"}:
             raise ValueError(
                 f"MBConvBlock requires a channels-last norm_type ('rms' or 'layer'); got {norm_type!r}."
@@ -256,10 +279,13 @@ class MBConvBlock(nn.Module):
         x = self.in_proj(x)
         if self.gated:
             x, z = x.chunk(2, dim=-1)
-        # depthwise conv in channels-first
-        x = rearrange(x, "b l c -> b c l")
-        x = self.conv(x)
-        x = rearrange(x, "b c l -> b l c")
+        if self.conv_impl == "shift":
+            x = depthwise_conv1d_shift(x, self.conv)
+        else:
+            # depthwise conv in channels-first
+            x = rearrange(x, "b l c -> b c l")
+            x = self.conv(x)
+            x = rearrange(x, "b c l -> b l c")
         if self.gated:
             x = x * self.act(z)
         else:

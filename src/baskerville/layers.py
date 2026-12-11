@@ -386,6 +386,34 @@ class AttentionEnformer(nn.Module):
         return self.out_proj(out)
 
 
+
+def depthwise_conv1d_shift(x: Tensor, conv: nn.Conv1d) -> Tensor:
+    """Depthwise Conv1d on a channels-last tensor as k shifted multiply-adds.
+
+    Same result as ``conv(x.transpose(1, 2)).transpose(1, 2)`` for a depthwise
+    (``groups == channels``) Conv1d with an odd kernel and padding ``k // 2``
+    ("same"), up to floating-point rounding. Under torch.compile the sum fuses into
+    one pointwise kernel (and the backward into fused kernels), instead of
+    PyTorch's native depthwise kernel plus two layout transposes. Weight and bias
+    are cast to ``x.dtype`` so the output dtype matches the Conv1d under autocast.
+
+    x: (B, L, C). Returns (B, L, C).
+    """
+    k = conv.kernel_size[0]
+    if k % 2 != 1 or conv.groups != conv.in_channels or conv.out_channels != conv.in_channels:
+        raise ValueError("depthwise_conv1d_shift needs a depthwise Conv1d with an odd kernel")
+    p = k // 2
+    length = x.shape[1]
+    w = conv.weight[:, 0, :].to(x.dtype)  # (C, k)
+    xp = F.pad(x, (0, 0, p, p))
+    out = xp[:, 0:length, :] * w[:, 0]
+    for j in range(1, k):
+        out = out + xp[:, j : j + length, :] * w[:, j]
+    if conv.bias is not None:
+        out = out + conv.bias.to(x.dtype)
+    return out
+
+
 class Hydra(nn.Module):
     """
     Copyright (c) 2024, Sukjun Hwang, Aakash Lahoti, Ratish Puduppully, Tri Dao, Albert Gu.
@@ -412,12 +440,16 @@ class Hydra(nn.Module):
         # Fused kernel and sharding options
         chunk_size=256,
         layer_idx=None,  # Absorb kwarg for general module
+        conv_impl="native",  # "native": nn.Conv1d; "shift": depthwise_conv1d_shift
         device=None,
         dtype=None,
     ):
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__()
         _import_mamba()
+        if conv_impl not in ("native", "shift"):
+            raise ValueError(f"conv_impl must be 'native' or 'shift'; got {conv_impl!r}")
+        self.conv_impl = conv_impl
         self.d_model = d_model
         self.d_state = d_state
         self.d_conv = d_conv
@@ -539,9 +571,12 @@ class Hydra(nn.Module):
         dt = F.softplus(dt + self.dt_bias)  # (2 * B, L, nheads)
 
         # 1D Convolution
-        xBC = self.act(
-            self.conv1d(xBC.transpose(1, 2)).transpose(1, 2)
-        )  # (B, L, self.d_inner + 2 * (2 * ngroups * d_state))
+        if self.conv_impl == "shift":
+            xBC = self.act(depthwise_conv1d_shift(xBC, self.conv1d))
+        else:
+            xBC = self.act(
+                self.conv1d(xBC.transpose(1, 2)).transpose(1, 2)
+            )  # (B, L, self.d_inner + 2 * (2 * ngroups * d_state))
 
         # Split into 3 main branches: X, B, C
         # These correspond to V, K, Q respectively in the SSM/attention duality

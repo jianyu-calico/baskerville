@@ -29,9 +29,10 @@ import pytorch_lightning as pl
 import torch
 import torch.distributed as dist
 
-from baskerville import dataset, metrics
+from baskerville import dataset, loss_weights, metrics
 from baskerville.lightning import science
 from baskerville.lightning.data import GlobalBatchSampler, ShardedEvalSampler
+from baskerville.region_steering import RegionSteering
 from baskerville.types import BatchData
 
 
@@ -151,6 +152,7 @@ class SeqNNModule(pl.LightningModule):
         eval_data: list,
         out_dir: str,
         allow_world_size_change: bool = False,
+        steer_data=None,
     ):
         super().__init__()
         science.check_supported(params)
@@ -163,6 +165,8 @@ class SeqNNModule(pl.LightningModule):
         self.out_dir = out_dir
         self.allow_world_size_change = allow_world_size_change
         self.num_datasets = len(train_data)
+        self.steer_data = steer_data
+        self.steering = None
 
         p = params
         self.seed = int(p["seed"])
@@ -249,6 +253,24 @@ class SeqNNModule(pl.LightningModule):
             p, self.train_data, device, out
         )
         self.__dict__["dev_module"] = dev_module
+        if p.get("region_steering"):
+            if self.trainer.world_size != 1:
+                raise ValueError("region_steering supports one device")
+            if self.steer_data is None:
+                raise ValueError("region_steering needs the steering (valid) dataset")
+            lw_di = loss_weights.weighted_dataset(
+                p.get("loss_weights"), len(self.train_data)
+            )
+            self.steering = RegionSteering(
+                p["region_steering"],
+                self.lw,
+                lw_di,
+                self.train_data[lw_di],
+                self.steer_data,
+                p,
+                device,
+                out,
+            )
         self.qmap_weight, qmap_fns = science.build_qmap_fns(p, self.train_data, device)
         if qmap_fns is not None and p.get("compile", False):
             qmap_fns = [torch.compile(fn, dynamic=False) for fn in qmap_fns]
@@ -436,7 +458,14 @@ class SeqNNModule(pl.LightningModule):
         sw = torch.tensor(self.species_weights[di]).to(
             device=device, dtype=torch.float32
         )
-        _, bin_w, sample_w = science.batch_loss_weights(self.lw, di, bd, device)
+        labels, bin_w, sample_w = science.batch_loss_weights(self.lw, di, bd, device)
+        if self.steering is not None and self.steering.due(di, self._global_step):
+            # steer the class table on this batch (current weights), then train with
+            # the updated table
+            self.steering.update(
+                self, x, y, labels, bin_w, sample_w, self._global_step, self.current_epoch
+            )
+            labels, bin_w, sample_w = science.batch_loss_weights(self.lw, di, bd, device)
         unit_mask = None
         if self.dev_module is not None and bd.unit_mask is not None:
             unit_mask = bd.unit_mask.to(device, non_blocking=True)
@@ -821,6 +850,9 @@ class SeqNNModule(pl.LightningModule):
                 "seed": self.seed,
                 "train_windows_digest": self._train_windows_digests(),
                 "ranks": ranks,
+                "steering": None
+                if self.steering is None
+                else self.steering.state_dict(),
             }
             path = f"{self.out_dir}/last.ckpt"
             torch.save(state, f"{path}.tmp")
@@ -870,6 +902,10 @@ class SeqNNModule(pl.LightningModule):
         self.saved_best_files = list(s["saved_best_files"])
         self.last_epoch = s["last_epoch"]
         self._global_step = s["global_step"]
+        if self.steering is not None:
+            if s.get("steering") is None:
+                raise ValueError("region_steering run resumed from a checkpoint without it")
+            self.steering.load_state_dict(s["steering"])
         local = None
         if s["world_size"] == world:
             if "ranks" in s:

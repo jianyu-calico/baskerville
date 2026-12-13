@@ -377,6 +377,10 @@ class Trainer:
         ``hook`` may edit them in place (see ``loss_weights.StepInfo``).
         """
         config = self.params.get("loss_weights", {}) or {}
+        if config.get("normalize", "group") != "group":
+            raise ValueError("loss_weights.normalize other than group needs hound_train_pl")
+        if self.params.get("region_steering"):
+            raise ValueError("region_steering needs hound_train_pl")
         self.hook = (
             hook if hook is not None else loss_weights.load_hook(config.get("hook"))
         )

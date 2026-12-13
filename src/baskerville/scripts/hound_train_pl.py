@@ -100,7 +100,31 @@ def build_datasets(args, params, parser):
             cross=args.cross,
         )
         eval_data.append(early_stop_subset(valid, train_params))
-    return train_data, eval_data
+    steer = train_params.get("region_steering")
+    steer_data = None
+    if steer:
+        if lw_di is None or class_map is None:
+            parser.error("region_steering needs loss_weights.bin_classes")
+        steer_units = None
+        if steer.get("target") == "deviation":
+            d = steer.get("deviation", {}) or {}
+            steer_units = loss_weights.RegionClassMap.unit_map(
+                d.get("bin_classes", lw["bin_classes"]),
+                d.get("unit_classes", ["gene_var", "gene_const"]),
+            )
+        # the validation fold only (never test): its own dataset, so the early-stop
+        # set and its loaders are untouched
+        steer_data = dataset.SeqDataset(
+            args.data_dirs[lw_di],
+            split_label="valid",
+            mode="eval",
+            unit_map=steer_units,
+            extra_crop_bp=extra_crop_bp,
+            extra_crop_bins=extra_crop_bins,
+            fold=args.fold,
+            cross=args.cross,
+        )
+    return train_data, eval_data, steer_data
 
 
 def main(argv=None):
@@ -179,7 +203,7 @@ def main(argv=None):
         np.random.seed(seed)
         torch.manual_seed(seed)
 
-    train_data, eval_data = build_datasets(args, params, parser)
+    train_data, eval_data, steer_data = build_datasets(args, params, parser)
     restrict_train_windows(
         train_data, train_params, args.out_dir if rank0 else os.devnull
     )
@@ -211,6 +235,7 @@ def main(argv=None):
         eval_data,
         args.out_dir,
         allow_world_size_change=args.allow_world_size_change,
+        steer_data=steer_data,
     )
     if args.devices > 1:
         # buffers (BatchNorm running stats) stay per rank and are averaged before each

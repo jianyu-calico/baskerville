@@ -160,6 +160,8 @@ class LossWeights:
     sample_weights: list
     track_groups: list
     class_bin_counts: list
+    # tracks per group of each weighted dataset's table (None: shared table or unset)
+    group_tracks: list = dataclasses.field(default_factory=list)
 
     @property
     def any(self) -> bool:
@@ -174,16 +176,35 @@ def setup_loss_weights(train_data, config, loss: str, device, out_dir=None):
     if config.get("hook"):
         raise ValueError("loss_weights.hook is not supported by hound_train_pl v1")
     lw_di = loss_weights.weighted_dataset(config, len(train_data))
-    cws, sws, tgs, counts = [], [], [], []
+    normalize = config.get("normalize", "group")
+    if normalize not in ("group", "global"):
+        raise ValueError(f"loss_weights.normalize must be group or global, not {normalize!r}")
+    cws, sws, tgs, counts, gts = [], [], [], [], []
     for di, ds in enumerate(train_data):
-        cw = sw = tg = None
+        cw = sw = tg = gt = None
         if getattr(ds, "class_map", None) is not None:
             by_split = loss_weights.class_bin_counts_by_split(ds)
             loss_weights.check_class_coverage(ds, by_split)
             counts.append(by_split["train"])
-            w = loss_weights.normalize_class_weights(
-                ds.class_map.class_weights, by_split["train"]
-            )
+            if not ds.class_map.shared:
+                groups = ds.class_map.track_groups(
+                    ds.targets_df,
+                    config.get("group_by", "assay"),
+                    config.get("group_map"),
+                    ds.strand_pair,
+                )
+                gt = np.bincount(groups, minlength=ds.class_map.num_groups)
+            if normalize == "global":
+                # one scale for the whole table: the groups' (assays') shares are free
+                w = loss_weights.normalize_class_weights_global(
+                    ds.class_map.class_weights,
+                    by_split["train"],
+                    gt if gt is not None else [ds.num_targets],
+                )
+            else:
+                w = loss_weights.normalize_class_weights(
+                    ds.class_map.class_weights, by_split["train"]
+                )
             if out_dir is not None:
                 loss_weights.write_class_weights(
                     f"{out_dir}/class_weights_ds{di}.tsv", ds.class_map, w, by_split
@@ -193,12 +214,6 @@ def setup_loss_weights(train_data, config, loss: str, device, out_dir=None):
                 if config.get("group_by") or config.get("group_map"):
                     print("warning: group_by/group_map ignored for a shared table")
             else:
-                groups = ds.class_map.track_groups(
-                    ds.targets_df,
-                    config.get("group_by", "assay"),
-                    config.get("group_map"),
-                    ds.strand_pair,
-                )
                 tg = torch.tensor(groups, device=device)
         if config.get("sample_weights") and di == lw_di:
             raw = loss_weights.read_sample_weights(
@@ -209,7 +224,8 @@ def setup_loss_weights(train_data, config, loss: str, device, out_dir=None):
         cws.append(cw)
         sws.append(sw)
         tgs.append(tg)
-    lw = LossWeights(cws, sws, tgs, counts)
+        gts.append(gt)
+    lw = LossWeights(cws, sws, tgs, counts, gts)
     if lw.any and loss not in WEIGHTED_LOSSES:
         raise ValueError(f"loss weights need one of {WEIGHTED_LOSSES}, not {loss}")
     return lw

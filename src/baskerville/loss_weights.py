@@ -248,6 +248,27 @@ def normalize_class_weights(weights: np.ndarray, bin_counts: np.ndarray) -> np.n
     return weights / means
 
 
+def cell_counts(bin_counts, group_tracks) -> np.ndarray:
+    """(num_classes, num_groups) training (bin, track) pairs per table cell: the bins of
+    each class times the tracks of each group."""
+    return np.outer(
+        np.asarray(bin_counts, dtype=float), np.asarray(group_tracks, dtype=float)
+    )
+
+
+def normalize_class_weights_global(
+    weights: np.ndarray, bin_counts: np.ndarray, group_tracks: np.ndarray
+) -> np.ndarray:
+    """Rescale a (num_classes, num_groups) table by one factor so the mean weight over
+    all training (bin, track) pairs is 1. Unlike ``normalize_class_weights`` the
+    groups' (assays') shares are not fixed: only the overall scale is."""
+    n = cell_counts(bin_counts, group_tracks)
+    mean = (weights * n).sum() / max(n.sum(), 1)
+    if mean <= 0:
+        raise ValueError("class weights are zero on every training (bin, track) pair")
+    return weights / mean
+
+
 def read_sample_weights(path: str | Path, windows: pd.DataFrame) -> np.ndarray:
     """Weight per row of ``windows`` (columns chrom, start, end); unlisted windows get 1."""
     table = pd.read_csv(path, sep="\t", dtype={"chrom": str})
@@ -475,6 +496,17 @@ def project_weights(weights, bin_counts, lo: float, hi: float, iters: int = 60):
 
         return torch.tensor(out, dtype=weights.dtype, device=weights.device)
     return out
+
+
+def project_weights_global(weights, bin_counts, group_tracks, lo: float, hi: float):
+    """Map a (num_classes, num_groups) table onto {lo <= w <= hi, mean 1 over all
+    training (bin, track) pairs}: ``project_weights`` on the flattened table, with
+    each cell counted by its (bin, track) pairs (one scale for the whole table)."""
+    shape = weights.shape
+    n = cell_counts(bin_counts, group_tracks).reshape(-1)
+    flat = weights.reshape(-1, 1)
+    out = project_weights(flat, n, lo, hi)
+    return out.reshape(shape)
 
 
 def bed_keys(bed) -> set:

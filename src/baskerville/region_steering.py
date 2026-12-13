@@ -353,7 +353,10 @@ class RegionSteering:
             lw_loss = metrics.weighted_reduce(per, module.target_w[di], "mean")
             total = lw_loss
             if module.qmap_fns is not None and module.qmap_weight[di] > 0:
-                total = total + module.qmap_weight[di] * module.qmap_fns[di](cov, y)
+                # the eager module behind a torch.compile wrapper: compiled backward
+                # graphs refuse retain_graph, which the cell gradients need
+                qmap = getattr(module.qmap_fns[di], "_orig_mod", module.qmap_fns[di])
+                total = total + module.qmap_weight[di] * qmap(cov, y)
         per_track = per.detach().float().sum(0)
         g_all = flat_grad(total, params)
         grads = class_gradients(

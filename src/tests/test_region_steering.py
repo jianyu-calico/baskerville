@@ -299,3 +299,15 @@ def test_steered_run_resumes_exactly(tmp_path, monkeypatch):
     b = pd.read_csv(out / "steering.tsv", sep="\t").drop_duplicates(
         ["update", "class", "group"], keep="last")
     assert np.allclose(a.weight.to_numpy(), b.weight.to_numpy())
+
+
+def test_steering_runs_with_compile(tmp_path):
+    """compile: true (as E022): the steering pass must not call compiled modules, whose
+    backward refuses retain_graph (the GPU smoke r6qltrhfbv7gcqwbgg98 failed so)."""
+    data = steer_data(tmp_path / "q1")
+    dirs = [data, steer_data(tmp_path / "q2")]
+    p = e022_params(tmp_path, data, steering=steer_cfg("qmap"), epochs=1)
+    p["train"]["compile"] = True
+    out = run(tmp_path, "compiled", p, dirs)
+    st = pd.read_csv(out / "steering.tsv", sep="\t")
+    assert len(st) > 0 and st.moved.max() == 1

@@ -46,11 +46,24 @@ def up(x):
     return x if x.dtype in (torch.float32, torch.float64) else x.float()
 
 
-def strict_fp32() -> None:
-    """No TF32: its ~1e-3 matmul rounding would swamp the finite difference."""
+def strict_fp32() -> str:
+    """No TF32: its ~1e-3 matmul rounding would swamp the finite difference. Covers
+    torch matmuls / cuDNN and Triton kernels (mamba-ssm's Hydra scan): Triton's fp32
+    tl.dot defaults to TF32 on NVIDIA unless TRITON_F32_DEFAULT says otherwise (an
+    explicit setting is kept, e.g. for a TF32 control). Returns the Triton setting."""
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
+    os.environ.setdefault("TRITON_F32_DEFAULT", "ieee")
+    try:
+        import triton  # noqa: PLC0415
+
+        knob = triton.knobs.language.fp32_default
+    except (ImportError, AttributeError):
+        knob = None
+    if knob is not None and knob != os.environ["TRITON_F32_DEFAULT"]:
+        raise RuntimeError(f"Triton fp32 default {knob!r} != TRITON_F32_DEFAULT")
+    return os.environ["TRITON_F32_DEFAULT"]
 
 
 # -- validation halves ----------------------------------------------------------------

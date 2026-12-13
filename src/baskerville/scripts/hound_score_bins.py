@@ -86,7 +86,8 @@ def parse_args(argv=None):
 
 
 def load(args):
-    PB.strict_fp32()
+    args.triton_f32 = PB.strict_fp32()
+    print(f"TRITON_F32_DEFAULT={args.triton_f32}", flush=True)
     with open(args.params_file) as fh:
         params = json.load(fh)
     p = params["train"]
@@ -272,7 +273,8 @@ def cmd_score(args):
         if not torch.equal(fp.flat(), theta0):
             raise RuntimeError("parameters changed during scoring")
         meta = {"part": k, "windows": pidx.tolist(), "seconds": time.time() - t0,
-                "eps_rel": args.eps_rel, "jvp": args.jvp, "sum_check": checks,
+                "eps_rel": args.eps_rel, "jvp": args.jvp, "triton_f32": args.triton_f32,
+                "sum_check": checks,
                 "classes": ["other", *CLASSES], "directions": list(dirs)}
         PB.write_part(pdir, arrays, meta)
         print(f"part {k}: {len(pidx)} windows, {time.time() - t0:.0f} s, "
@@ -314,7 +316,8 @@ def cmd_fdcheck(args):
             per_eps[e] = {k: PB.sum_bins(s, PB.BIN128).flatten().double().cpu() for k, s in scores.items()}
             for k, c in chk.items():
                 rows.append({"window": int(w), "eps_rel": e, "direction": k, **c,
-                             "determinism_max_abs": det, "seconds_all_dirs": secs})
+                             "determinism_max_abs": det, "seconds_all_dirs": secs,
+                             "triton_f32": args.triton_f32})
         if args.try_fwd:
             try:
                 t0 = time.time()
@@ -332,11 +335,17 @@ def cmd_fdcheck(args):
                 rows.append({"window": int(w), "eps_rel": "fwd", "error": f"{type(e).__name__}: {e}"[:500]})
         ref = per_eps["fwd"] if "fwd" in per_eps else (
             per_eps[1e-3] if 1e-3 in per_eps else per_eps[sorted(per_eps, key=str)[len(per_eps) // 2]])
+        fd_eps = sorted(e for e in per_eps if e != "fwd")
         for e, d in per_eps.items():
+            nxt = None
+            if e != "fwd" and fd_eps.index(e) + 1 < len(fd_eps):
+                nxt = per_eps[fd_eps[fd_eps.index(e) + 1]]
             for k, s in d.items():
-                r = ref[k]
-                rows.append({"window": int(w), "eps_rel": e, "direction": k,
-                             "corr128_vs_ref": float(np.corrcoef(s, r)[0, 1])})
+                row = {"window": int(w), "eps_rel": e, "direction": k,
+                       "corr128_vs_ref": float(np.corrcoef(s, ref[k])[0, 1])}
+                if nxt is not None:  # agreement with the next larger eps
+                    row["corr128_vs_next"] = float(np.corrcoef(s, nxt[k])[0, 1])
+                rows.append(row)
     pd.DataFrame(rows).to_csv(f"{args.out_dir}/fdcheck.tsv", sep="\t", index=False)
     df = pd.DataFrame(rows)
     df["eps_rel"] = df["eps_rel"].astype(str)

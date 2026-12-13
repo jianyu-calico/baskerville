@@ -72,6 +72,12 @@ def parse_args(argv=None):
                    help="optional file of training-dataset indexes to score (a subset)")
     s.add_argument("--max_seconds", type=float, default=0,
                    help="stop cleanly after the part that passes this wall time")
+    n = sub.add_parser("nulls")
+    common(n)
+    n.add_argument("--directions", required=True, help="the main directions.pt (its u_A, v norms)")
+    n.add_argument("--seeds", default="1,2", help="Gaussian null seeds")
+    n.add_argument("--perm_seed", type=int, default=7,
+                   help="seed of the RNA group shuffle for the permuted deviation target (-1: none)")
     f = sub.add_parser("fdcheck")
     common(f)
     f.add_argument("--directions", required=True)
@@ -227,6 +233,58 @@ def cmd_directions(args):
     print(json.dumps(meta["cos_A_B"], indent=1))
 
 
+def cmd_nulls(args):
+    """Null directions for read-out 1 (lead, 2026-12-13): Gaussian vectors with the
+    norm of v_deviation_A and u_A projected out; and the deviation target with RNA
+    track-to-group labels shuffled, its gradient on half A, u_A projected out.
+    Written as directions.pt-style {"projected": {(name, "A"): v}}."""
+    import types  # noqa: PLC0415
+
+    params, p, steer, model, fp = load(args)
+    main = torch.load(args.directions, map_location="cpu", weights_only=False)
+    u = main["raw"][("u", "A")].to(args.device)
+    norm = float(main["projected"][("deviation", "A")].norm())
+    out = {"projected": {}, "raw": {}, "windows": {}}
+    meta = {"directions": args.directions, "norm": norm}
+    for sd in map(int, args.seeds.split(",")):
+        v = PB.null_direction(sum(fp.sizes), sd, norm, u)
+        out["projected"][(f"null{sd}", "A")] = v.cpu()
+        meta[f"null{sd}_cos_u"] = RS.cosine(v, u)
+    if args.perm_seed >= 0:
+        dev = steer.get("deviation", {})
+        units = loss_weights.RegionClassMap.unit_map(
+            args.bin_classes, dev.get("unit_classes", ["gene_var", "gene_const"]))
+        valid = dataset.SeqDataset(args.data_dir, split_label="valid", mode="eval",
+                                   unit_map=units, fold=args.fold, cross=args.cross)
+        RS.check_valid_fold(valid)
+        train = dataset.SeqDataset(args.data_dir, split_label="train", mode="eval",
+                                   fold=args.fold, cross=args.cross)
+        split_check(args, [valid, train])
+        cfg = steer_config(steer, "deviation")
+        df = PB.shuffled_groups(train.targets_df, cfg.rna_assay, cfg.rna_groups,
+                                train.strand_pair, args.perm_seed)
+        moved = int((df["group"].to_numpy() != train.targets_df["group"].to_numpy()).sum())
+        ds = types.SimpleNamespace(targets_df=df, target_hist=train.target_hist,
+                                   strand_pair=train.strand_pair, target_length=train.target_length)
+        tree = PB.restricted_tree_loss(p).to(args.device)
+        fn = RS.build_target(cfg, ds, p, args.device, tree)[0]
+        order = main["windows"]["A"]
+        raw, log, nw = PB.compute_directions(
+            model_fn_for(model), fp, batches(valid, order, args.batch_size, args.device),
+            {"permdev": fn}, tree)
+        v = PB.project_out(raw["permdev"], raw["u"])
+        out["projected"][("permdev", "A")] = v.cpu()
+        out["raw"][("permdev", "A")] = raw["permdev"].cpu()
+        meta.update({"permdev_windows": int(nw), "permdev_tracks_moved": moved,
+                     "permdev_cos_u_main": RS.cosine(raw["u"], u),
+                     "permdev_cos_deviation_A": RS.cosine(v, main["projected"][("deviation", "A")].to(v.device))})
+    os.makedirs(args.out_dir, exist_ok=True)
+    torch.save(out, f"{args.out_dir}/nulls.pt")
+    with open(f"{args.out_dir}/meta.json", "w") as fh:
+        json.dump(meta, fh, indent=1, default=str)
+    print(json.dumps(meta, indent=1, default=str))
+
+
 def load_directions(path, device):
     d = torch.load(path, map_location="cpu", weights_only=False)
     return {f"{k}_{h}": v.to(device) for (k, h), v in d["projected"].items()}
@@ -250,7 +308,7 @@ def cmd_score(args):
     loss_fn = loss_fn.to(args.device)
     target_w = science.target_weights([ds], p.get("loss_weight", []), args.device)[0]
     theta0 = fp.flat()
-    pairs = [(t, f"{t}_A", f"{t}_B") for t in TARGETS]
+    pairs = [(t, f"{t}_A", f"{t}_B") for t in TARGETS if f"{t}_A" in dirs and f"{t}_B" in dirs]
     mf = model_fn_for(model)
     jvp_fn = jvp_for(args, model, fp)
     t_start = time.time()
@@ -355,7 +413,8 @@ def cmd_fdcheck(args):
 
 def main(argv=None):
     args = parse_args(argv)
-    {"directions": cmd_directions, "score": cmd_score, "fdcheck": cmd_fdcheck}[args.cmd](args)
+    {"directions": cmd_directions, "score": cmd_score, "fdcheck": cmd_fdcheck,
+     "nulls": cmd_nulls}[args.cmd](args)
 
 
 if __name__ == "__main__":

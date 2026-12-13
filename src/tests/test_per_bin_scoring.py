@@ -254,6 +254,41 @@ def test_cli_directions_score_fdcheck(tmp_path, monkeypatch):
     assert max(c["rel_diff"] for c in pm2["sum_check"].values()) < 1e-4
 
 
+def test_null_direction_and_shuffled_groups(tmp_path):
+    u = torch.randn(500)
+    a = PB.null_direction(500, 1, 3.0, u)
+    b = PB.null_direction(500, 1, 3.0, u)
+    c = PB.null_direction(500, 2, 3.0, u)
+    assert torch.equal(a, b) and not torch.equal(a, c)
+    assert abs(float(a.norm()) - 3.0) < 1e-4 and abs(RS.cosine(a, u)) < 1e-5
+    df = pd.DataFrame({"identifier": list("abcdefgh"), "assay": ["rna"] * 6 + ["dnase", "rna"],
+                       "group": ["g1", "g1", "g2", "g2", "g3", "g3", "d", "other"]})
+    sp = np.array([1, 0, 2, 3, 4, 5, 6, 7])  # tracks 0, 1 = a strand pair
+    out = PB.shuffled_groups(df, "rna", ["g1", "g2", "g3"], sp, seed=0)
+    assert out.group[0] == out.group[1]  # the pair moves together
+    reps = [0, 2, 3, 4, 5]  # one entry per sample (the pair counts once)
+    assert sorted(out.group[reps]) == sorted(df.group[reps])  # group sizes in samples kept
+    assert list(out.group[6:]) == ["d", "other"]  # other tracks untouched
+    assert any(PB.shuffled_groups(df, "rna", ["g1", "g2", "g3"], sp, seed=k).group[:6].tolist()
+               != df.group[:6].tolist() for k in range(5))
+
+
+def test_cli_nulls_and_scoring(tmp_path):
+    data, pf, sf, mfile, bed = cli_setup(tmp_path)
+    com = [str(pf), str(mfile), str(data), "--fold", "0", "--steer_params", str(sf),
+           "--bin_classes", str(bed), "--device", "cpu", "--batch_size", "2"]
+    d = tmp_path / "dirs"
+    HS.main(["directions", *com, "-o", str(d)])
+    n = tmp_path / "nulls"
+    HS.main(["nulls", *com, "-o", str(n), "--directions", str(d / "directions.pt")])
+    nd = torch.load(n / "nulls.pt", weights_only=False)
+    assert sorted(k[0] for k in nd["projected"]) == ["null1", "null2", "permdev"]
+    s = tmp_path / "scores"
+    HS.main(["score", *com, "-o", str(s), "--directions", str(n / "nulls.pt"), "--part_size", "4"])
+    agg = np.load(sorted(s.glob("part_*"))[0] / "aggregates.npz")
+    assert "wt_null1_A" in agg and "wt_permdev_A" in agg and not any(k.startswith("mom") for k in agg)
+
+
 def test_cli_refuses_weighted_params(tmp_path):
     data, pf, sf, mfile, bed = cli_setup(tmp_path)
     p = json.loads(pf.read_text())

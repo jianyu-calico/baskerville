@@ -239,6 +239,33 @@ def compute_directions(model_fn, fp: FlatParams, batches, targets: dict, tree_lo
     return dirs, log, n
 
 
+def null_direction(n: int, seed: int, norm: float, u, device=None):
+    """A Gaussian trunk-parameter vector (seeded) with u projected out and scaled to
+    ``norm``: the null control for the split-half read-out."""
+    g = torch.Generator(device="cpu").manual_seed(int(seed))
+    z = torch.randn(n, generator=g, dtype=torch.float32).to(u.device if device is None else device)
+    z = project_out(z, u)
+    return z * (norm / z.norm().clamp_min(1e-30))
+
+
+def shuffled_groups(targets_df, assay: str, groups, strand_pair, seed: int):
+    """targets_df with the targets.txt ``group`` labels of ``assay`` tracks in ``groups``
+    permuted across samples (a strand pair moves together; group sizes kept)."""
+    df = targets_df.reset_index(drop=True).copy()
+    sel = ((df["assay"] == assay) & df["group"].isin(list(groups))).to_numpy()
+    sp = np.arange(len(df)) if strand_pair is None else np.asarray(strand_pair)
+    rep = np.minimum(np.arange(len(df)), sp)
+    samples = np.unique(rep[sel])
+    labels = df["group"].to_numpy().copy()
+    perm = np.random.default_rng(seed).permutation(len(samples))
+    new = dict(zip(samples, labels[samples[perm]]))
+    for i in np.flatnonzero(sel):
+        labels[i] = new[rep[i]]
+    df["group"] = labels
+    df.index = targets_df.index
+    return df
+
+
 def project_directions(raw: dict, target_names) -> dict:
     """v_target <- v - (v.u/u.u) u for each target; u kept."""
     out = {"u": raw["u"]}

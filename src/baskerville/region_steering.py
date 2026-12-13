@@ -225,42 +225,10 @@ class RegionSteering:
     # -- targets -------------------------------------------------------------------
 
     def _build_target(self, ds, p):
-        t = self.cfg.target
-        if t == "tree":
-            return lambda yh, y, unit_mask: self.val_loss(yh, y)
-        if t == "qmap":
-            fn = metrics.QmapCrossTrackLoss(
-                ds.targets_df,
-                ds.target_hist,
-                p.get("weight_range", 1),
-                p.get("weight_exp", 1),
-                p.get("spec_group_min", 20),
-                form="proj",
-            ).to(self.device)
-            fn = restrict_qmap(fn, self.cfg.rna_groups)
-            self.qmap_target = fn
-            return lambda yh, y, unit_mask: fn(yh, y)
-        dcfg = dict(self.cfg.deviation)
-        groups = sample_groups(
-            ds.targets_df, self.cfg.rna_assay, self.cfg.rna_groups, ds.strand_pair
-        )
-        pw = metrics.position_weights(
-            ds.target_length, p.get("weight_range", 1), p.get("weight_exp", 1)
-        )
-        for key in ("threshold", "pseudocount", "denominators"):
-            if key not in dcfg:
-                raise ValueError(f"region_steering.deviation.{key} is required (calibrate offline)")
-        fn = deviation_loss.DeviationLoss(
-            groups,
-            pw.flatten(),
-            block_bins=int(dcfg.get("block_bins", 4)),
-            pseudocount=dcfg["pseudocount"],
-            threshold=dcfg["threshold"],
-            denominators=dcfg["denominators"],
-            space=dcfg.get("space", "untransformed"),
-        ).to(self.device)
-        self.dev_target = fn
-        return lambda yh, y, unit_mask: fn(yh, y, unit_mask)
+        fn, mods = build_target(self.cfg, ds, p, self.device, self.val_loss)
+        for name, m in mods.items():
+            setattr(self, name, m)
+        return fn
 
     # -- validation batches ----------------------------------------------------------
 
@@ -461,6 +429,47 @@ class RegionSteering:
             self.lw.class_weights[self.di].copy_(
                 torch.exp(self.log_w).to(self.lw.class_weights[self.di])
             )
+
+
+def build_target(cfg: SteeringConfig, ds, p: dict, device, tree_loss=None):
+    """(target(yhat, y, unit_mask), {attribute: module}) for ``cfg.target`` on dataset
+    ``ds`` (targets_df, target_hist, strand_pair, target_length) and the training
+    params ``p``. ``tree_loss`` is the validation PoissonTreeLoss of the tree target.
+    Shared by RegionSteering and per_bin_scoring."""
+    t = cfg.target
+    if t == "tree":
+        if tree_loss is None:
+            raise ValueError("build_target: the tree target needs tree_loss")
+        return (lambda yh, y, unit_mask: tree_loss(yh, y)), {}
+    if t == "qmap":
+        fn = metrics.QmapCrossTrackLoss(
+            ds.targets_df,
+            ds.target_hist,
+            p.get("weight_range", 1),
+            p.get("weight_exp", 1),
+            p.get("spec_group_min", 20),
+            form="proj",
+        ).to(device)
+        fn = restrict_qmap(fn, cfg.rna_groups)
+        return (lambda yh, y, unit_mask: fn(yh, y)), {"qmap_target": fn}
+    dcfg = dict(cfg.deviation)
+    groups = sample_groups(ds.targets_df, cfg.rna_assay, cfg.rna_groups, ds.strand_pair)
+    pw = metrics.position_weights(
+        ds.target_length, p.get("weight_range", 1), p.get("weight_exp", 1)
+    )
+    for key in ("threshold", "pseudocount", "denominators"):
+        if key not in dcfg:
+            raise ValueError(f"region_steering.deviation.{key} is required (calibrate offline)")
+    fn = deviation_loss.DeviationLoss(
+        groups,
+        pw.flatten(),
+        block_bins=int(dcfg.get("block_bins", 4)),
+        pseudocount=dcfg["pseudocount"],
+        threshold=dcfg["threshold"],
+        denominators=dcfg["denominators"],
+        space=dcfg.get("space", "untransformed"),
+    ).to(device)
+    return (lambda yh, y, unit_mask: fn(yh, y, unit_mask)), {"dev_target": fn}
 
 
 def trainer_parse_loss(p: dict):

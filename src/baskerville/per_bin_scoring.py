@@ -358,25 +358,24 @@ def check_sum(fp, x, y, loss_fn, target_w, dirs, scores, model_fn):
 
 
 def write_part(part_dir, arrays: dict, meta: dict) -> None:
-    """Write one part: big s128 arrays as .npy, the rest as aggregates.npz, then DONE
-    (a part without DONE is redone on resume)."""
-    tmp = part_dir + ".tmp"
-    os.makedirs(tmp, exist_ok=True)
+    """Write one part: big s128 arrays as .npy, the rest as aggregates.npz, meta.json,
+    then DONE (a part without DONE is redone on resume). Files are written in place:
+    gcsfuse (the job's $OUT) can't rename directories, so a stale DONE is removed first
+    and DONE is written last."""
+    os.makedirs(part_dir, exist_ok=True)
+    done = f"{part_dir}/DONE"
+    if os.path.exists(done):
+        os.remove(done)
     small = {}
     for k, a in arrays.items():
         if k.startswith("s128_"):
-            np.save(f"{tmp}/{k}.npy", a)
+            np.save(f"{part_dir}/{k}.npy", a)
         else:
             small[k] = a
-    np.savez(f"{tmp}/aggregates.npz", **small)
-    with open(f"{tmp}/meta.json", "w") as f:
+    np.savez(f"{part_dir}/aggregates.npz", **small)
+    with open(f"{part_dir}/meta.json", "w") as f:
         json.dump(meta, f, indent=1)
-    if os.path.exists(part_dir):
-        import shutil  # noqa: PLC0415
-
-        shutil.rmtree(part_dir)
-    os.rename(tmp, part_dir)
-    with open(f"{part_dir}/DONE", "w") as f:
+    with open(done, "w") as f:
         f.write(time.strftime("%Y-%m-%d %H:%M:%S\n"))
 
 

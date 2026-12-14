@@ -289,6 +289,19 @@ def test_cli_nulls_and_scoring(tmp_path):
     assert "wt_null1_A" in agg and "wt_permdev_A" in agg and not any(k.startswith("mom") for k in agg)
 
 
+def test_write_part_needs_no_rename(tmp_path, monkeypatch):
+    def no_rename(*a, **k):
+        raise OSError(24, "gcsfuse cannot rename directories")
+
+    monkeypatch.setattr(PB.os, "rename", no_rename)
+    d = str(tmp_path / "part_0000")
+    arrays = {"s128_q_A": np.zeros((2, 3, 4), np.uint16), "wt_q_A": np.ones((2, 3))}
+    PB.write_part(d, arrays, {"part": 0})
+    assert (tmp_path / "part_0000" / "DONE").exists()
+    PB.write_part(d, {**arrays, "wt_q_A": np.full((2, 3), 2.0)}, {"part": 0})  # redo in place
+    assert np.load(tmp_path / "part_0000" / "aggregates.npz")["wt_q_A"][0, 0] == 2.0
+
+
 def test_cli_refuses_weighted_params(tmp_path):
     data, pf, sf, mfile, bed = cli_setup(tmp_path)
     p = json.loads(pf.read_text())

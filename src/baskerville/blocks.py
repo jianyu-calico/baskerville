@@ -386,6 +386,208 @@ class ConvTower(nn.Module):
         return x, crs
 
 
+class StemConv2dCL(nn.Module):
+    """Mathematically identical ConvDNA + ConvTower stem using 4D Conv2d(1, k) +
+    BatchNorm2d + MaxPool2d(1, 2) in native ``torch.channels_last`` (NHWC) layout.
+
+    Eliminates cuDNN NCHW<->NHWC layout transposes on bf16 GPUs while keeping
+    exact mathematical parity with ``ConvDNA`` followed by ``ConvTower``.
+    Expects and returns ``(N, C, L)`` tensors.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 4,
+        init_channels: int = 384,
+        out_channels: int = 768,
+        init_kernel_size: int = 13,
+        kernel_size: int = 5,
+        divisible_by: int = 64,
+        init_pool_size: int = 2,
+        pool_size: int = 2,
+        repeat: int = 4,
+        act_func: str = "silu",
+        norm_type: str = "batch",
+        conv_bias: bool = False,
+        grad_checkpoint: bool = False,
+    ) -> None:
+        super().__init__()
+        if norm_type != "batch":
+            raise ValueError(
+                f"StemConv2dCL only supports norm_type='batch'; got {norm_type!r}."
+            )
+        if init_kernel_size % 2 != 1 or kernel_size % 2 != 1:
+            raise ValueError(
+                f"StemConv2dCL requires odd kernel sizes; got init_kernel_size={init_kernel_size}, kernel_size={kernel_size}."
+            )
+        self.grad_checkpoint = grad_checkpoint
+        self.output_stride_factor = init_pool_size * (pool_size**repeat)
+
+        self.conv_dna = nn.Conv2d(
+            in_channels,
+            init_channels,
+            kernel_size=(1, init_kernel_size),
+            padding=(0, init_kernel_size // 2),
+            bias=True,
+        )
+        nn.init.kaiming_normal_(
+            self.conv_dna.weight, mode="fan_in", nonlinearity="relu"
+        )
+        self.pool_dna = (
+            nn.MaxPool2d(
+                kernel_size=(1, init_pool_size),
+                stride=(1, init_pool_size),
+                ceil_mode=True,
+            )
+            if init_pool_size > 1
+            else nn.Identity()
+        )
+
+        # Match ConvTower geometric channel progression
+        scale_channels = np.exp(np.log(out_channels / init_channels) / repeat)
+
+        def _round(v: float) -> int:
+            return int(np.round(v / divisible_by) * divisible_by)
+
+        ch_pairs = []
+        rep_out = float(init_channels)
+        for _ in range(repeat):
+            rep_in = rep_out
+            rep_out = rep_in * scale_channels
+            ch_pairs.append((_round(rep_in), _round(rep_out)))
+        self.ch_pairs = ch_pairs
+
+        self.norms = nn.ModuleList()
+        self.convs = nn.ModuleList()
+        self.pools = nn.ModuleList()
+        for cin, cout in ch_pairs:
+            self.norms.append(nn.BatchNorm2d(cin, eps=1e-4))
+            c = nn.Conv2d(
+                cin,
+                cout,
+                kernel_size=(1, kernel_size),
+                padding=(0, kernel_size // 2),
+                bias=conv_bias,
+            )
+            nn.init.kaiming_normal_(c.weight, mode="fan_in", nonlinearity="relu")
+            self.convs.append(c)
+            self.pools.append(
+                nn.MaxPool2d(
+                    kernel_size=(1, pool_size), stride=(1, pool_size), ceil_mode=True
+                )
+                if pool_size > 1
+                else nn.Identity()
+            )
+        self.act = Activation(act_func)
+        self.to_channels_last_()
+
+    def to_channels_last_(self) -> "StemConv2dCL":
+        self.conv_dna.weight.data = self.conv_dna.weight.data.to(
+            memory_format=torch.channels_last
+        )
+        for c in self.convs:
+            c.weight.data = c.weight.data.to(memory_format=torch.channels_last)
+        return self
+
+    def copy_weights_from(self, conv_dna: ConvDNA, conv_tower: ConvTower) -> None:
+        """Copy exact weights and BN stats from ConvDNA + ConvTower."""
+        with torch.no_grad():
+            self.conv_dna.weight.copy_(conv_dna.conv.weight.unsqueeze(2))
+            self.conv_dna.bias.copy_(conv_dna.conv.bias)
+            conv_blocks = [
+                m for m in conv_tower.layers if not isinstance(m, nn.MaxPool1d)
+            ]
+            if len(conv_blocks) != len(self.convs):
+                raise ValueError(
+                    f"Expected {len(self.convs)} ConvBlocks, got {len(conv_blocks)}."
+                )
+            for i, cb in enumerate(conv_blocks):
+                self.norms[i].weight.copy_(cb.norm.layer.weight)
+                self.norms[i].bias.copy_(cb.norm.layer.bias)
+                self.norms[i].running_mean.copy_(cb.norm.layer.running_mean)
+                self.norms[i].running_var.copy_(cb.norm.layer.running_var)
+                self.convs[i].weight.copy_(cb.conv.weight.unsqueeze(2))
+                if self.convs[i].bias is not None and cb.conv.bias is not None:
+                    self.convs[i].bias.copy_(cb.conv.bias)
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = x.unsqueeze(2).to(memory_format=torch.channels_last)
+        if self.grad_checkpoint:
+            h = checkpoint(self.conv_dna, h, use_reentrant=False)
+            h = checkpoint(self.pool_dna, h, use_reentrant=False)
+        else:
+            h = self.pool_dna(self.conv_dna(h))
+        for norm, conv, pool in zip(self.norms, self.convs, self.pools):
+            if self.grad_checkpoint:
+                h = checkpoint(
+                    lambda t, n=norm, c=conv: c(self.act(n(t))), h, use_reentrant=False
+                )
+                h = checkpoint(pool, h, use_reentrant=False)
+            else:
+                h = pool(conv(self.act(norm(h))))
+        return h.squeeze(2)
+
+
+class Conv3ResBlock(nn.Module):
+    """Dense (or grouped) residual 1D conv block for 32 bp local mixing.
+
+    Expects and returns ``(N, C, L)`` tensors. Defaults to ``norm_type='batch'``
+    and ``groups=1`` (dense k=3), matching the B200 microbench C5/C6 configuration.
+    Also supports ``norm_type='rms'`` (channels-last RMSNorm).
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        kernel_size: int = 3,
+        groups: int = 1,
+        num_convs: int = 1,
+        act_func: str = "silu",
+        norm_type: str = "batch",
+        dropout: float = 0.05,
+        layer_scale: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if norm_type not in ("batch", "rms"):
+            raise ValueError(
+                f"Conv3ResBlock supports norm_type 'batch' or 'rms'; got {norm_type!r}."
+            )
+        self.norm_type = norm_type
+        self.num_convs = num_convs
+        self.norms = nn.ModuleList()
+        self.convs = nn.ModuleList()
+        for _ in range(num_convs):
+            self.norms.append(Norm(norm_type, in_dim=channels))
+            c = nn.Conv1d(
+                channels,
+                channels,
+                kernel_size=kernel_size,
+                padding="same",
+                groups=groups,
+                bias=True,
+            )
+            nn.init.kaiming_normal_(c.weight, mode="fan_in", nonlinearity="relu")
+            self.convs.append(c)
+        self.act = Activation(act_func)
+        self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
+        self.gamma = (
+            nn.Parameter(layer_scale * torch.ones(channels)) if layer_scale else None
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = x
+        for norm, conv in zip(self.norms, self.convs):
+            if self.norm_type == "rms":
+                h = rearrange(norm(rearrange(h, "b c l -> b l c")), "b l c -> b c l")
+            else:
+                h = norm(h)
+            h = conv(self.act(h))
+        h = self.dropout(h)
+        if self.gamma is not None:
+            h = h * self.gamma.view(1, -1, 1)
+        return x + h
+
+
 class Crop(nn.Module):
     """
     Crop layer for 1D data.
@@ -1025,12 +1227,59 @@ class DropPath(nn.Module):
         return x * mask / keep
 
 
+def _round_hidden(channels: int, expand: float, round_to: int = 64) -> int:
+    return max(round_to, int(round(channels * expand / round_to)) * round_to)
+
+
+class SwiGLUBlock(nn.Module):
+    """Pre-RMSNorm SwiGLU FFN residual sub-block on ``(N, L, C)`` tensors."""
+
+    def __init__(
+        self,
+        channels: int,
+        expand: float = 4.0,
+        hidden: Optional[int] = None,
+        round_to: int = 64,
+        dropout: float = 0.0,
+        drop_path: float = 0.0,
+        layer_scale: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.hidden = (
+            int(hidden)
+            if hidden is not None
+            else _round_hidden(channels, expand, round_to)
+        )
+        self.norm = Norm("rms", channels)
+        self.w12 = nn.Linear(channels, 2 * self.hidden, bias=False)
+        self.w3 = nn.Linear(self.hidden, channels, bias=False)
+        self.gamma = (
+            nn.Parameter(layer_scale * torch.ones(channels)) if layer_scale else None
+        )
+        self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
+        self.drop_path = DropPath(drop_path) if drop_path > 0 else nn.Identity()
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = self.w12(self.norm(x))
+        g, v = h.chunk(2, dim=-1)
+        h = self.w3(nn.functional.silu(g) * v)
+        if self.gamma is not None:
+            h = h * self.gamma
+        h = self.dropout(h)
+        h = self.drop_path(h)
+        return torch.add(x, h)
+
+
 class HydraBlock(nn.Module):
     """
-    Residual Hydra block.
+    Residual Hydra block with optional Pre-RMSNorm SwiGLU FFN sub-block.
 
     Args:
         layer_scale (float): LayerScale init; 0 (default) disables it.
+        ffn_type (str | None): Optional FFN sub-block ('swiglu' or None, default None).
+        ffn_expand (float): Expansion ratio for FFN hidden dim (default 4.0).
+        ffn_hidden (int | None): Explicit FFN hidden dim (overrides ffn_expand).
+        ffn_round_to (int): Rounding multiple for ffn_expand (default 64).
     """
 
     def __init__(
@@ -1040,6 +1289,10 @@ class HydraBlock(nn.Module):
         version: int = 2,
         drop_path: float = 0,
         layer_scale: float = 0,
+        ffn_type: Optional[str] = None,
+        ffn_expand: float = 4.0,
+        ffn_hidden: Optional[int] = None,
+        ffn_round_to: int = 64,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -1055,13 +1308,29 @@ class HydraBlock(nn.Module):
         )
         self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
         self.drop_path = DropPath(drop_path) if drop_path > 0 else nn.Identity()
+        if ffn_type is None:
+            self.ffn = None
+        elif ffn_type == "swiglu":
+            self.ffn = SwiGLUBlock(
+                channels=channels,
+                expand=ffn_expand,
+                hidden=ffn_hidden,
+                round_to=ffn_round_to,
+                dropout=dropout,
+                drop_path=drop_path,
+                layer_scale=layer_scale,
+            )
+        else:
+            raise ValueError(
+                f"Unsupported ffn_type={ffn_type!r}; expected None or 'swiglu'."
+            )
 
     def forward(self, x: Tensor) -> Tensor:
         """
         Forward pass
 
         Args:
-            x : Input tensor of shape (N, C, L)
+            x : Input tensor of shape (N, L, C)
 
         Returns:
             Output tensor
@@ -1074,6 +1343,8 @@ class HydraBlock(nn.Module):
         x = self.dropout(x)
         x = self.drop_path(x)
         x = torch.add(x_input, x)
+        if self.ffn is not None:
+            x = self.ffn(x)
         return x
 
 
@@ -1691,7 +1962,10 @@ name_module = {
     "BorzoiHead": BorzoiHead,
     "ConvDNA": ConvDNA,
     "ConvBlock": ConvBlock,
+    "Conv3ResBlock": Conv3ResBlock,
     "ConvTower": ConvTower,
+    "StemConv2dCL": StemConv2dCL,
+    "SwiGLUBlock": SwiGLUBlock,
     "Crop": Crop,
     "Final": Final,
     "FinalBorzoi": FinalBorzoi,

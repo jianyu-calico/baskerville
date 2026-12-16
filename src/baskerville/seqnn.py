@@ -874,8 +874,12 @@ class SeqNNMod(nn.Module):
                 self.seq_length - 2 * self.output_crop_bp
             ) // self.output_stride
 
+        block = block_module(**block_args)
+
         # track output stride
-        if "pool_size" in block_args:
+        if hasattr(block, "output_stride_factor"):
+            self.output_stride *= block.output_stride_factor
+        elif "pool_size" in block_args:
             block_pool = block_args["pool_size"] ** block_args.get("repeat", 1)
             self.output_stride *= block_pool
         elif "stride" in block_args:
@@ -889,7 +893,7 @@ class SeqNNMod(nn.Module):
         if "crop_size" in block_args:
             self.output_crop_bp += self.output_stride * block_args["crop_size"]
 
-        return block_module(**block_args)
+        return block
 
     def forward(
         self, x, hi=0, di=None, gene_out_mask=None, gene_presence=None

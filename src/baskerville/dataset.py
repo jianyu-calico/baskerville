@@ -2,6 +2,7 @@ import glob
 import hashlib
 import json
 import multiprocessing
+import os
 
 from natsort import natsorted
 import numpy as np
@@ -16,6 +17,134 @@ from torch.utils.data import Dataset, Sampler
 from baskerville import dna
 from baskerville.types import BatchData
 from baskerville.deprecated.dataset import *
+
+
+_DNA_ASCII_LUT = np.full(256, 4, dtype=np.uint8)
+for _ch, _idx in (
+    ("A", 0),
+    ("a", 0),
+    ("C", 1),
+    ("c", 1),
+    ("G", 2),
+    ("g", 2),
+    ("T", 3),
+    ("t", 3),
+):
+    _DNA_ASCII_LUT[ord(_ch)] = _idx
+
+
+def _merge_forbidden_intervals(
+    seqs_bed: pd.DataFrame, forbidden_labels: set[str]
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Merge sorted half-open [start, end) intervals per chrom for ``forbidden_labels``."""
+    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    if not forbidden_labels:
+        return out
+    sub = seqs_bed[seqs_bed["label"].isin(forbidden_labels)]
+    for chrom, grp in sub.groupby("chrom", sort=False):
+        starts = grp["start"].to_numpy(dtype=np.int64)
+        ends = grp["end"].to_numpy(dtype=np.int64)
+        order = np.argsort(starts, kind="mergesort")
+        m_starts, m_ends = [], []
+        for s, e in zip(starts[order], ends[order]):
+            s_i, e_i = int(s), int(e)
+            if m_starts and s_i <= m_ends[-1]:
+                if e_i > m_ends[-1]:
+                    m_ends[-1] = e_i
+            else:
+                m_starts.append(s_i)
+                m_ends.append(e_i)
+        out[str(chrom)] = (
+            np.asarray(m_starts, dtype=np.int64),
+            np.asarray(m_ends, dtype=np.int64),
+        )
+    return out
+
+
+def forbidden_fold_labels(
+    data_dir: str, split_label: str, *, fold: int | None, cross: int = 0
+) -> set[str]:
+    """Fold labels whose DNA must be N-masked in flanking wings to prevent leakage.
+
+    - ``train`` masks test and valid folds.
+    - ``valid`` masks the test fold.
+    - ``test`` and explicit ``foldN`` eval splits return an empty set (real genomic flanks).
+    """
+    if split_label == "test" or split_label.startswith("fold"):
+        return set()
+    if fold is None:
+        raise ValueError(
+            f"mask_folds=True for split_label={split_label!r} requires --fold"
+        )
+    num_folds = discover_num_folds(data_dir)
+    if num_folds is None:
+        raise ValueError(
+            f"mask_folds=True requested for {data_dir}, but no examples/fold*.zarr found"
+        )
+    splits = compute_fold_splits(num_folds, fold, cross)
+    if split_label == "train":
+        return {f"fold{splits['test']}", f"fold{splits['valid']}"}
+    if split_label == "valid":
+        return {f"fold{splits['test']}"}
+    raise ValueError(
+        f"mask_folds=True does not support split_label={split_label!r}"
+    )
+
+
+def resolve_flank_config(
+    train_params: dict,
+    data_dir: str,
+    di: int,
+    num_datasets: int,
+    split_label: str,
+    *,
+    fold: int | None,
+    cross: int = 0,
+) -> dict:
+    """Resolve optional ``train.flank_context`` into kwargs for ``SeqDataset``.
+
+    Supports either a single dict (with ``dataset`` index when ``num_datasets > 1``)
+    or a per-dataset list of dicts / None. ``BASKERVILLE_GENOME_FASTA`` env var
+    overrides ``genome_fasta`` when set.
+    """
+    fc = train_params.get("flank_context")
+    if not fc:
+        return {}
+    if isinstance(fc, list):
+        if di >= len(fc) or not fc[di]:
+            return {}
+        cfg = fc[di]
+    elif isinstance(fc, dict):
+        if num_datasets > 1 and "dataset" not in fc:
+            raise ValueError(
+                "train.flank_context.dataset is required with multiple data directories"
+            )
+        target_di = int(fc.get("dataset", 0))
+        if di != target_di:
+            return {}
+        cfg = fc
+    else:
+        raise ValueError("train.flank_context must be a dict or list of dicts")
+
+    flank_pad_bp = int(cfg.get("flank_pad_bp", 0))
+    if flank_pad_bp == 0:
+        return {}
+    fasta = os.environ.get("BASKERVILLE_GENOME_FASTA") or cfg.get("genome_fasta")
+    if not fasta:
+        raise ValueError(
+            "train.flank_context requires genome_fasta (or BASKERVILLE_GENOME_FASTA)"
+        )
+    mask_folds = bool(cfg.get("mask_folds", True))
+    forbidden = (
+        forbidden_fold_labels(data_dir, split_label, fold=fold, cross=cross)
+        if mask_folds
+        else set()
+    )
+    return {
+        "flank_pad_bp": flank_pad_bp,
+        "genome_fasta": fasta,
+        "mask_forbidden_labels": forbidden or None,
+    }
 
 
 def discover_num_folds(data_dir: str) -> int | None:
@@ -151,6 +280,9 @@ class SeqDataset(Dataset):
         cross: int = 0,
         class_map=None,
         unit_map=None,
+        flank_pad_bp: int = 0,
+        genome_fasta: str | None = None,
+        mask_forbidden_labels=None,
     ):
         super().__init__()
         self.data_dir = data_dir
@@ -161,6 +293,16 @@ class SeqDataset(Dataset):
         self.skip_genes = skip_genes
         self.fold = fold
         self.cross = cross
+        self.flank_pad_bp = int(flank_pad_bp or 0)
+        self.genome_fasta = genome_fasta
+        self.mask_forbidden_labels = (
+            set(mask_forbidden_labels) if mask_forbidden_labels else set()
+        )
+        self._fasta = None
+        self._chrom_lengths = None
+        self._forbidden_intervals = {}
+        if self.flank_pad_bp < 0:
+            raise ValueError(f"flank_pad_bp must be >= 0, got {self.flank_pad_bp}")
 
         # read data parameters
         data_stats_file = f"{self.data_dir}/statistics.json"
@@ -174,10 +316,20 @@ class SeqDataset(Dataset):
         self.data_crop_bp = data_stats.get("crop_bp", 0)
         self.has_coverage = self.num_targets > 0
 
-        # update sequence statistics based on optional cropping
-        if self.extra_crop_bp is not None:
+        # update sequence statistics based on optional cropping / flanking
+        if self.flank_pad_bp > 0:
+            if self.extra_crop_bp is not None and self.extra_crop_bp != 0:
+                raise ValueError(
+                    "flank_pad_bp cannot be combined with non-zero extra_crop_bp"
+                )
+            if not self.genome_fasta or not Path(self.genome_fasta).exists():
+                raise FileNotFoundError(
+                    f"flank_pad_bp={self.flank_pad_bp} requires existing genome_fasta, got {self.genome_fasta!r}"
+                )
+            self.seq_length += 2 * self.flank_pad_bp
+        elif self.extra_crop_bp is not None:
             self.seq_length -= 2 * self.extra_crop_bp
-        elif self.extra_crop_bins is not None:
+        if self.extra_crop_bins is not None:
             self.target_length -= 2 * self.extra_crop_bins
 
         # read targets (conditional on coverage data)
@@ -230,6 +382,44 @@ class SeqDataset(Dataset):
         # so only extra output cropping moves the first bin
         self.bin_offset = (self.extra_crop_bins or 0) * self.pool_width
 
+        # validate flanking FASTA coordinates and precompute fold-boundary N-masks
+        if self.flank_pad_bp > 0:
+            if self.seqs_bed is None or self.seq_indexes is None:
+                raise ValueError(
+                    f"flank_pad_bp={self.flank_pad_bp} needs {seqs_bed_file} matching the zarr files"
+                )
+            core_rows = self.seqs_bed.iloc[self.seq_indexes]
+            core_len = data_stats["seq_length"]
+            if not (core_rows["end"].to_numpy() - core_rows["start"].to_numpy() == core_len).all():
+                raise ValueError(
+                    f"flank_pad_bp requires every sequences.bed row to span data seq_length={core_len}"
+                )
+            import pysam  # noqa: PLC0415
+
+            with pysam.FastaFile(self.genome_fasta) as fa:
+                self._chrom_lengths = dict(zip(fa.references, fa.lengths))
+            missing = set(core_rows["chrom"].unique()) - set(self._chrom_lengths)
+            if missing:
+                raise ValueError(
+                    f"chromosomes {sorted(missing)[:5]} missing from genome_fasta {self.genome_fasta}"
+                )
+            if self.mask_forbidden_labels:
+                self._forbidden_intervals = _merge_forbidden_intervals(
+                    self.seqs_bed, self.mask_forbidden_labels
+                )
+                for chrom, (f_starts, f_ends) in self._forbidden_intervals.items():
+                    sub = core_rows[core_rows["chrom"] == chrom]
+                    if sub.empty or len(f_starts) == 0:
+                        continue
+                    c_starts = sub["start"].to_numpy(dtype=np.int64)
+                    c_ends = sub["end"].to_numpy(dtype=np.int64)
+                    pos = np.searchsorted(f_ends, c_starts, side="right")
+                    clamped = np.minimum(pos, len(f_starts) - 1)
+                    if np.any((pos < len(f_starts)) & (f_starts[clamped] < c_ends)):
+                        raise ValueError(
+                            f"core {self.split_label} windows on {chrom} overlap forbidden labels {sorted(self.mask_forbidden_labels)}"
+                        )
+
         # auto-detect gene data unless explicitly skipped
         self.has_genes = False
         if not self.skip_genes:
@@ -253,6 +443,41 @@ class SeqDataset(Dataset):
     def _open_zarr(self):
         """Open zarr stores (called lazily so each DataLoader worker gets its own handles)."""
         self.zarr_data = [zarr.open(zf, mode="r") for zf in self.zarr_files]
+        if self.flank_pad_bp > 0 and self._fasta is None:
+            import pysam  # noqa: PLC0415
+
+            self._fasta = pysam.FastaFile(self.genome_fasta)
+
+    def _read_flanked_sequence(self, idx: int) -> np.ndarray:
+        """Read [row.start - flank_pad_bp, row.end + flank_pad_bp) from genome_fasta,
+        N-padding out-of-bounds chromosome ends and N-masking any base overlapping
+        ``mask_forbidden_labels``."""
+        row = self.seqs_bed.iloc[self.seq_indexes[idx]]
+        chrom = str(row.chrom)
+        w_start = int(row.start) - self.flank_pad_bp
+        w_end = int(row.end) + self.flank_pad_bp
+        seq_indexes = np.full(self.seq_length, self.seq_depth, dtype=np.uint8)
+
+        clen = self._chrom_lengths[chrom]
+        fetch_s = max(0, w_start)
+        fetch_e = min(clen, w_end)
+        if fetch_e > fetch_s:
+            seq_str = self._fasta.fetch(chrom, fetch_s, fetch_e)
+            seq_indexes[fetch_s - w_start : fetch_e - w_start] = _DNA_ASCII_LUT[
+                np.frombuffer(seq_str.encode("ascii"), dtype=np.uint8)
+            ]
+
+        forb = self._forbidden_intervals.get(chrom)
+        if forb is not None:
+            f_starts, f_ends = forb
+            lo = int(np.searchsorted(f_ends, w_start, side="right"))
+            hi = int(np.searchsorted(f_starts, w_end, side="left"))
+            for i in range(lo, hi):
+                ov_s = max(w_start, int(f_starts[i]))
+                ov_e = min(w_end, int(f_ends[i]))
+                if ov_e > ov_s:
+                    seq_indexes[ov_s - w_start : ov_e - w_start] = self.seq_depth
+        return seq_indexes
 
     def __len__(self):
         if self.example_rows is not None:
@@ -325,7 +550,10 @@ class SeqDataset(Dataset):
         si = zidx - self.zarr_cumseqs[zi]
 
         # read example
-        seq_indexes = self.zarr_data[zi]["sequence"][si]
+        if self.flank_pad_bp > 0:
+            seq_indexes = self._read_flanked_sequence(idx)
+        else:
+            seq_indexes = self.zarr_data[zi]["sequence"][si]
 
         # read coverage targets if available
         targets = None
@@ -676,6 +904,41 @@ class SeqDatasetTeacher(Dataset):
     def _open_zarr(self):
         """Open zarr stores (called lazily so each DataLoader worker gets its own handles)."""
         self.zarr_data = [zarr.open(zf, mode="r") for zf in self.zarr_files]
+        if self.flank_pad_bp > 0 and self._fasta is None:
+            import pysam  # noqa: PLC0415
+
+            self._fasta = pysam.FastaFile(self.genome_fasta)
+
+    def _read_flanked_sequence(self, idx: int) -> np.ndarray:
+        """Read [row.start - flank_pad_bp, row.end + flank_pad_bp) from genome_fasta,
+        N-padding out-of-bounds chromosome ends and N-masking any base overlapping
+        ``mask_forbidden_labels``."""
+        row = self.seqs_bed.iloc[self.seq_indexes[idx]]
+        chrom = str(row.chrom)
+        w_start = int(row.start) - self.flank_pad_bp
+        w_end = int(row.end) + self.flank_pad_bp
+        seq_indexes = np.full(self.seq_length, self.seq_depth, dtype=np.uint8)
+
+        clen = self._chrom_lengths[chrom]
+        fetch_s = max(0, w_start)
+        fetch_e = min(clen, w_end)
+        if fetch_e > fetch_s:
+            seq_str = self._fasta.fetch(chrom, fetch_s, fetch_e)
+            seq_indexes[fetch_s - w_start : fetch_e - w_start] = _DNA_ASCII_LUT[
+                np.frombuffer(seq_str.encode("ascii"), dtype=np.uint8)
+            ]
+
+        forb = self._forbidden_intervals.get(chrom)
+        if forb is not None:
+            f_starts, f_ends = forb
+            lo = int(np.searchsorted(f_ends, w_start, side="right"))
+            hi = int(np.searchsorted(f_starts, w_end, side="left"))
+            for i in range(lo, hi):
+                ov_s = max(w_start, int(f_starts[i]))
+                ov_e = min(w_end, int(f_ends[i]))
+                if ov_e > ov_s:
+                    seq_indexes[ov_s - w_start : ov_e - w_start] = self.seq_depth
+        return seq_indexes
 
     def __len__(self):
         return self.zarr_cumseqs[-1]

@@ -137,11 +137,15 @@ def main():
         params_model["strand_pair"] = dataset.strand_pair_indices(targets_df)
 
     # construct eval data
+    flank_kwargs = dataset.resolve_flank_config(
+        params_train, args.data_dir, args.di, 1, args.split, fold=None, cross=0
+    )
     eval_data = dataset.SeqDataset(
         args.data_dir,
         split_label=args.split,
         mode="eval",
         targets_file=args.targets_file if targets_df is not None else None,
+        **flank_kwargs,
     )
 
     # initialize model

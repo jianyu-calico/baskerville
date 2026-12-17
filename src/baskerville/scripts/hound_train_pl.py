@@ -75,8 +75,30 @@ def build_datasets(args, params, parser):
             lw["bin_classes"], lw["class_weights"], lw.get("default_class")
         )
     train_data, eval_data = [], []
+    n_ds = len(args.data_dirs)
     for di, data_dir in enumerate(args.data_dirs):
         ds_class_map = class_map if di == lw_di else None
+        try:
+            train_flank = dataset.resolve_flank_config(
+                train_params,
+                data_dir,
+                di,
+                n_ds,
+                "train",
+                fold=args.fold,
+                cross=args.cross,
+            )
+            valid_flank = dataset.resolve_flank_config(
+                train_params,
+                data_dir,
+                di,
+                n_ds,
+                "valid",
+                fold=args.fold,
+                cross=args.cross,
+            )
+        except ValueError as e:
+            parser.error(str(e))
         train_data.append(
             dataset.SeqDataset(
                 data_dir,
@@ -88,6 +110,7 @@ def build_datasets(args, params, parser):
                 extra_crop_bins=extra_crop_bins,
                 fold=args.fold,
                 cross=args.cross,
+                **train_flank,
             )
         )
         valid = dataset.SeqDataset(
@@ -98,6 +121,7 @@ def build_datasets(args, params, parser):
             extra_crop_bins=extra_crop_bins,
             fold=args.fold,
             cross=args.cross,
+            **valid_flank,
         )
         eval_data.append(early_stop_subset(valid, train_params))
     return train_data, eval_data

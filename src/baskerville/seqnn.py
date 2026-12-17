@@ -41,6 +41,7 @@ class SeqNN:
         self.ensemble_shifts = [0]
         self.strand_pair = None
         self.seq_length = params.get("seq_length", None)
+        self.crop_bins = params.get("crop_bins", None)
         self.mix_dtype = torch.float32
         self.output_slice = output_slice
 
@@ -103,6 +104,7 @@ class SeqNN:
             self.output_slice,
             global_vars,
             self.seq_length,
+            crop_bins=self.crop_bins,
         )
 
         if self.verbose:
@@ -772,6 +774,7 @@ class SeqNNMod(nn.Module):
         output_slice=None,
         global_vars={},
         seq_length=None,
+        crop_bins=None,
     ):
         super(SeqNNMod, self).__init__()
         self.trunk_def = trunk_def
@@ -779,6 +782,17 @@ class SeqNNMod(nn.Module):
         self.heads_gene_def = heads_gene_def
         self.output_stride = 1
         self.output_crop_bp = 0
+        if crop_bins is None:
+            self.crop_bins = None
+        elif isinstance(crop_bins, int):
+            if crop_bins < 0:
+                raise ValueError(f"crop_bins must be >= 0, got {crop_bins}")
+            self.crop_bins = crop_bins
+        else:
+            crops = tuple(int(c) for c in crop_bins)
+            if any(c < 0 for c in crops):
+                raise ValueError(f"crop_bins entries must be >= 0, got {crops}")
+            self.crop_bins = crops
         # index tensor (not e.g. a pandas Index) so torch.compile can trace the slice
         if output_slice is not None:
             output_slice = torch.as_tensor(np.asarray(output_slice), dtype=torch.long)
@@ -891,6 +905,17 @@ class SeqNNMod(nn.Module):
 
         return block_module(**block_args)
 
+    def _head_crop(self, species_i: int) -> int:
+        if self.crop_bins is None:
+            return 0
+        if isinstance(self.crop_bins, int):
+            return self.crop_bins
+        if species_i >= len(self.crop_bins):
+            raise ValueError(
+                f"crop_bins has {len(self.crop_bins)} entries, cannot index species {species_i}"
+            )
+        return self.crop_bins[species_i]
+
     def forward(
         self, x, hi=0, di=None, gene_out_mask=None, gene_presence=None
     ) -> ModelOutput:
@@ -967,11 +992,21 @@ class SeqNNMod(nn.Module):
         gene_preds = []
 
         for species_i in species_indices:
+            crop = self._head_crop(species_i)
+            if crop > 0:
+                if x.shape[-1] <= 2 * crop:
+                    raise ValueError(
+                        f"crop_bins[{species_i}]={crop} cannot crop trunk output of length {x.shape[-1]}"
+                    )
+                h_in = x[..., crop:-crop]
+            else:
+                h_in = x
+
             # Process coverage head if exists for this species
             if self.heads_cov is not None and species_i < len(self.heads_cov):
                 head = self.heads_cov[species_i]
                 if head is not None:
-                    y_cov = head(x)
+                    y_cov = head(h_in)
                     if self.output_slice is not None:
                         y_cov = y_cov[:, self.output_slice, :]
                     coverage_preds.append(y_cov)
@@ -982,10 +1017,10 @@ class SeqNNMod(nn.Module):
                 if head is not None and gene_out_mask is not None:
                     # Gene heads need gene metadata, call directly (not through Sequential)
                     if len(head) == 1:
-                        y_gene = head[0](x, gene_out_mask, gene_presence)
+                        y_gene = head[0](h_in, gene_out_mask, gene_presence)
                     else:
                         # Multi-block head: process all but last, then call last with gene args
-                        h = x
+                        h = h_in
                         for block_idx, block in enumerate(head):
                             if block_idx == len(head) - 1:
                                 y_gene = block(h, gene_out_mask, gene_presence)

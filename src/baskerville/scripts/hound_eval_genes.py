@@ -151,6 +151,9 @@ def main(argv=None):
     # construct eval data
     extra_crop_bp = params_train.get("extra_crop_bp", None)
     extra_crop_bins = params_train.get("extra_crop_bins", None)
+    flank_kwargs = dataset.resolve_flank_config(
+        params_train, args.data_dir, args.head_i, 1, args.split, fold=None, cross=0
+    )
     eval_data = dataset.SeqDataset(
         args.data_dir,
         split_label=args.split,
@@ -159,6 +162,7 @@ def main(argv=None):
         extra_crop_bp=extra_crop_bp,
         extra_crop_bins=extra_crop_bins,
         skip_genes=True,
+        **flank_kwargs,
     )
 
     # initialize model

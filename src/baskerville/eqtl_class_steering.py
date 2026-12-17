@@ -51,14 +51,17 @@ class EqtlSteeringConfig:
     hi: float = 4.0
     pinned_classes: tuple[str, ...] = ("lowmap",)
     project_coverage: bool = True
-    use_jvp: bool = True
+    use_jvp: bool = False
     jvp_eps_rel: float = 1e-4
     norm_every: int = 8
     norm_beta: float = 0.8
+    class_grad_bf16: bool = True
+    calib_batch_size: int | None = 2
     eqtl_fwd_batch_size: int = 8
     eqtl_bwd_pairs_per_batch: int = 2
     val_eval_every_epochs: int = 1
     strict_fp32: bool = True
+    disable_tf32: bool = False
     rc: bool = True
     seed: int = 1
 
@@ -333,8 +336,13 @@ def _place_ref_alt(x_stored: torch.Tensor, i0: int, ref: str, alt: str) -> tuple
 
 
 @contextlib.contextmanager
-def _strict_eval_context(model: torch.nn.Module, device: torch.device, strict_fp32: bool):
-    """Run model in deterministic eval mode + strict fp32, restoring exact train state & buffers."""
+def _strict_eval_context(
+    model: torch.nn.Module,
+    device: torch.device,
+    strict_fp32: bool,
+    disable_tf32: bool = False,
+):
+    """Run model in deterministic eval mode + fp32 (autocast disabled), restoring exact train state & buffers."""
     was_training = model.training
     buffers = {k: v.detach().clone() for k, v in model.named_buffers()}
     prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
@@ -343,19 +351,19 @@ def _strict_eval_context(model: torch.nn.Module, device: torch.device, strict_fp
     devices = [device] if device.type == "cuda" else []
     try:
         model.eval()
-        if strict_fp32:
+        if strict_fp32 and disable_tf32:
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
             torch.set_float32_matmul_precision("highest")
         with torch.random.fork_rng(devices=devices):
-            with torch.autocast(device_type=device.type, enabled=False):
+            with torch.autocast(device_type=device.type, enabled=not strict_fp32):
                 yield
     finally:
         with torch.no_grad():
             for k, b in model.named_buffers():
                 b.copy_(buffers[k])
         model.train(was_training)
-        if strict_fp32:
+        if strict_fp32 and disable_tf32:
             torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
             torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
             torch.set_float32_matmul_precision(prev_prec)
@@ -677,7 +685,9 @@ class EqtlClassSteering:
         model = module.model
         params = RS.trunk_parameters(model)
 
-        with _strict_eval_context(model, x.device, self.cfg.strict_fp32):
+        with _strict_eval_context(
+            model, x.device, self.cfg.strict_fp32, disable_tf32=self.cfg.disable_tf32
+        ):
             v_raw, l_margin, active_frac, n_valid = self._compute_eqtl_direction(module, params)
             scores, meta = self._score_classes(
                 module, params, x, y, labels, bin_w, sample_w, v_raw
@@ -706,6 +716,15 @@ class EqtlClassSteering:
 
     def _score_classes(self, module, params, x, y, labels, bin_w, sample_w, v_raw):
         di = self.di
+        cbs = self.cfg.calib_batch_size
+        if cbs is not None and cbs < x.shape[0]:
+            x = x[:cbs]
+            y = y[:cbs]
+            labels = labels[:cbs]
+            if bin_w is not None:
+                bin_w = bin_w[:cbs]
+            if sample_w is not None:
+                sample_w = sample_w[:cbs]
         x_f = x.float()
         y_f = y.float()
         tg = self.lw.track_groups[di]
@@ -719,11 +738,21 @@ class EqtlClassSteering:
             or (next_upd % self.cfg.norm_every == 0)
         )
 
-        # Forward pass on current training batch (strict fp32, eval mode)
-        cov = RS.model_coverage(module, x_f, di).float()
-        loss_unw = self.unweighted_loss(cov, y_f, module.target_w[di])
-        per = self.train_loss(cov, y_f, None, bin_weights=bin_w, sample_weights=sample_w)
-        loss_w = metrics.weighted_reduce(per, module.target_w[di], "mean")
+        # Forward pass on calibration mini-batch (eval mode; bf16 autocast when class_grad_bf16=True & not use_jvp)
+        use_bf16 = (
+            self.cfg.class_grad_bf16
+            and (not self.cfg.use_jvp)
+            and getattr(module, "mix_dtype", torch.float32) != torch.float32
+        )
+        with torch.autocast(
+            device_type=x.device.type,
+            dtype=getattr(module, "mix_dtype", torch.bfloat16),
+            enabled=use_bf16,
+        ):
+            cov = RS.model_coverage(module, x_f, di)
+            loss_unw = self.unweighted_loss(cov, y_f, module.target_w[di])
+            per = self.train_loss(cov, y_f, None, bin_weights=bin_w, sample_weights=sample_w)
+            loss_w = metrics.weighted_reduce(per, module.target_w[di], "mean")
 
         u = RS.flat_grad(loss_unw, params, retain_graph=True)
         g_cov = RS.flat_grad(loss_w, params, retain_graph=True)
@@ -841,7 +870,8 @@ class EqtlClassSteering:
             dot_map = delta * jv
             total_dot_jv = float(dot_map.sum().item())
             exact_dot = float((g_cov @ v_unit).item())
-            sum_check = abs(total_dot_jv - exact_dot) / max(abs(exact_dot), 1e-12)
+            denom = max(float(dot_map.abs().sum().item()), abs(exact_dot), 1e-12)
+            sum_check = abs(total_dot_jv - exact_dot) / denom
 
             for cell in self.dyn_cells:
                 m = RS.cell_mask(labels, tg, *cell)
@@ -937,7 +967,9 @@ class EqtlClassSteering:
             by_win.setdefault((p.split, p.window), []).append(p)
         win_keys = sorted(by_win.keys())
 
-        with _strict_eval_context(module.model, self.device, self.cfg.strict_fp32):
+        with _strict_eval_context(
+            module.model, self.device, self.cfg.strict_fp32, disable_tf32=self.cfg.disable_tf32
+        ):
             win_chunk = 4
             for ci in range(0, len(win_keys), win_chunk):
                 batch_keys = win_keys[ci : ci + win_chunk]

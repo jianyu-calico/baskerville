@@ -37,25 +37,28 @@ from baskerville.eqtl_steer import (
 
 
 @contextlib.contextmanager
-def strict_fp32_context(device_type: str, enabled: bool = True):
-    """Disable autocast and TF32 for exact IEEE fp32 eQTL forwards/backwards."""
-    if not enabled:
-        yield
-        return
+def fp32_context(device_type: str, disable_tf32: bool = True):
+    """Run in pure float32 (autocast disabled), optionally disabling TF32 for IEEE fp32."""
     prev_matmul = (
-        torch.backends.cuda.matmul.allow_tf32 if device_type == "cuda" else None
+        torch.backends.cuda.matmul.allow_tf32 if (device_type == "cuda" and disable_tf32) else None
     )
-    prev_cudnn = torch.backends.cudnn.allow_tf32 if device_type == "cuda" else None
-    if device_type == "cuda":
+    prev_cudnn = (
+        torch.backends.cudnn.allow_tf32 if (device_type == "cuda" and disable_tf32) else None
+    )
+    if device_type == "cuda" and disable_tf32:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
     try:
         with torch.autocast(device_type=device_type, enabled=False):
             yield
     finally:
-        if device_type == "cuda":
+        if device_type == "cuda" and disable_tf32:
             torch.backends.cuda.matmul.allow_tf32 = prev_matmul
             torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+
+# Backward-compatible alias
+strict_fp32_context = fp32_context
 
 
 @dataclasses.dataclass
@@ -298,6 +301,8 @@ class EqtlAuxObjective:
         self.eval_before_train = bool(config.get("eval_before_train", True))
         self.rc = bool(config.get("rc", True))
         self.strict_fp32 = bool(config.get("strict_fp32", True))
+        self.train_disable_tf32 = bool(config.get("train_disable_tf32", self.strict_fp32))
+        self.eval_disable_tf32 = bool(config.get("eval_disable_tf32", self.strict_fp32))
         self.min_context_bp = int(config.get("min_context_bp", 196_608))
         self.seed = int(config.get("seed", 1))
 
@@ -593,7 +598,7 @@ class EqtlAuxObjective:
         sat_hi_cnt = 0
 
         try:
-            with strict_fp32_context(dev.type, enabled=self.strict_fp32):
+            with fp32_context(dev.type, disable_tf32=self.train_disable_tf32):
                 for i in range(0, len(units), self.microbatch_units):
                     chunk = units[i : i + self.microbatch_units]
                     seqs = []
@@ -725,8 +730,8 @@ class EqtlAuxObjective:
 
         win_chunk = 4
         try:
-            with torch.no_grad(), strict_fp32_context(
-                dev.type, enabled=self.strict_fp32
+            with torch.no_grad(), fp32_context(
+                dev.type, disable_tf32=self.eval_disable_tf32
             ):
                 for ci in range(0, len(win_ids), win_chunk):
                     w_batch = win_ids[ci : ci + win_chunk]

@@ -30,6 +30,7 @@ import torch
 import torch.distributed as dist
 
 from baskerville import dataset, metrics
+from baskerville.eqtl_mwn import EqtlMWNController
 from baskerville.lightning import science
 from baskerville.lightning.data import GlobalBatchSampler, ShardedEvalSampler
 from baskerville.types import BatchData
@@ -118,11 +119,18 @@ def truncate_epoch_log(path: str, limit: int) -> None:
             f.writelines(keep)
 
 
-def truncate_logs(out_dir: str, limit: int) -> None:
-    """Drop what was logged for epochs >= limit (log.txt, metrics.tsv, deviation_loss.tsv)."""
+def truncate_logs(out_dir: str, limit: int, global_step_limit: int | None = None) -> None:
+    """Drop what was logged for epochs >= limit (log.txt, metrics.tsv, deviation_loss.tsv, mwn logs)."""
     truncate_epoch_log(f"{out_dir}/log.txt", limit)
     truncate_log(f"{out_dir}/metrics.tsv", "epoch", limit)
     truncate_log(f"{out_dir}/deviation_loss.tsv", "epoch", limit)
+    truncate_log(f"{out_dir}/mwn_epoch_stats.tsv", "epoch", limit)
+    truncate_log(f"{out_dir}/mwn_diag_regions.tsv", "epoch", limit)
+    truncate_log(f"{out_dir}/mwn_fold1_eqtl.tsv", "epoch", limit)
+    if global_step_limit is not None:
+        truncate_log(f"{out_dir}/mwn_meta_steps.tsv", "global_step", global_step_limit)
+    else:
+        truncate_log(f"{out_dir}/mwn_meta_steps.tsv", "epoch", limit)
 
 
 def truncate_log(path: str, column: str, limit: int) -> None:
@@ -212,6 +220,7 @@ class SeqNNModule(pl.LightningModule):
         self.__dict__["train_model"] = train_model
         self.__dict__["dev_module"] = None
         self.__dict__["qmap_fns"] = None  # built in setup() on the device
+        self.__dict__["mwn_ctrl"] = None  # built in setup() when params["eqtl_mwn"] is set
         self.qmap_weight = [0] * self.num_datasets
 
         # training state saved in the resume checkpoint
@@ -249,6 +258,25 @@ class SeqNNModule(pl.LightningModule):
             p, self.train_data, device, out
         )
         self.__dict__["dev_module"] = dev_module
+        if p.get("eqtl_mwn"):
+            if self.trainer.world_size != 1:
+                raise ValueError("eqtl_mwn supports one device (world_size == 1)")
+            if self.loss_label not in science.WEIGHTED_LOSSES:
+                raise ValueError(
+                    f"eqtl_mwn needs one of {science.WEIGHTED_LOSSES}, not {self.loss_label}"
+                )
+            if self.lw.any:
+                raise ValueError("eqtl_mwn cannot be combined with static loss_weights")
+            mwn_di = int(p["eqtl_mwn"].get("dataset", 0))
+            self.__dict__["mwn_ctrl"] = EqtlMWNController(
+                p["eqtl_mwn"],
+                self.model,
+                self.train_data[mwn_di],
+                self.eval_data[mwn_di],
+                p,
+                device,
+                out,
+            )
         self.qmap_weight, qmap_fns = science.build_qmap_fns(p, self.train_data, device)
         if qmap_fns is not None and p.get("compile", False):
             qmap_fns = [torch.compile(fn, dynamic=False) for fn in qmap_fns]
@@ -441,16 +469,34 @@ class SeqNNModule(pl.LightningModule):
         if self.dev_module is not None and bd.unit_mask is not None:
             unit_mask = bd.unit_mask.to(device, non_blocking=True)
 
+        mwn = self.mwn_ctrl
+        if mwn is not None and mwn.due(di, self.current_epoch):
+            mwn.meta_update(self, x, y, self.current_epoch, self._global_step)
+
         opt = self.optimizers()
         opt.zero_grad()
         with torch.autocast(device_type=self.dev_type, dtype=self.mix_dtype):
-            yh = self.train_model(
-                x,
-                di,
-                di=self.model_di,
-                gene_out_mask=gene_out_mask,
-                gene_presence=gene_presence,
-            )
+            if mwn is not None and di == mwn.di:
+                yh, trunk_h = self.train_model(
+                    x,
+                    di,
+                    di=self.model_di,
+                    gene_out_mask=gene_out_mask,
+                    gene_presence=gene_presence,
+                    return_trunk=True,
+                )
+                bin_w = mwn.compute_train_bin_weights(
+                    trunk_h, yh.coverage, y, self.current_epoch
+                )
+                del trunk_h
+            else:
+                yh = self.train_model(
+                    x,
+                    di,
+                    di=self.model_di,
+                    gene_out_mask=gene_out_mask,
+                    gene_presence=gene_presence,
+                )
             terms = science.compute_loss(
                 yh,
                 y,
@@ -563,13 +609,25 @@ class SeqNNModule(pl.LightningModule):
                     device=self.device, dtype=torch.float32
                 )
                 with torch.autocast(device_type=self.dev_type, dtype=self.mix_dtype):
-                    yh = self.model(
-                        x,
-                        di,
-                        di=self.model_di,
-                        gene_out_mask=gene_out_mask,
-                        gene_presence=gene_presence,
-                    )
+                    if self.mwn_ctrl is not None and di == self.mwn_ctrl.di:
+                        yh, trunk_h = self.model(
+                            x,
+                            di,
+                            di=self.model_di,
+                            gene_out_mask=gene_out_mask,
+                            gene_presence=gene_presence,
+                            return_trunk=True,
+                        )
+                        self.mwn_ctrl.record_val_diag_batch(trunk_h, yh.coverage, y)
+                        del trunk_h
+                    else:
+                        yh = self.model(
+                            x,
+                            di,
+                            di=self.model_di,
+                            gene_out_mask=gene_out_mask,
+                            gene_presence=gene_presence,
+                        )
                     loss = science.compute_loss(
                         yh,
                         y,
@@ -662,7 +720,9 @@ class SeqNNModule(pl.LightningModule):
         else:
             self.unimproved += 1
         if rank0:
-            self._save_snapshots(ei, improved)
+            is_periodic = self._save_snapshots(ei, improved)
+            if self.mwn_ctrl is not None:
+                self.mwn_ctrl.on_epoch_end(self, ei, improved, is_periodic)
 
         for m in self.train_metrics + self.valid_metrics:
             m.reset()
@@ -741,6 +801,9 @@ class SeqNNModule(pl.LightningModule):
             )
         if check:
             self._atomic_save_state(f"{self.out_dir}/model_check{ei}.pth")
+        if self.mwn_ctrl is not None and ei == self.train_epochs_max - 1:
+            self._atomic_save_state(f"{self.out_dir}/model_ep{ei}.pth")
+        return check
 
     # -- resume ----------------------------------------------------------------------
     # Resume is explicit, as in baskerville: last.ckpt holds the model, optimizer,
@@ -821,6 +884,9 @@ class SeqNNModule(pl.LightningModule):
                 "seed": self.seed,
                 "train_windows_digest": self._train_windows_digests(),
                 "ranks": ranks,
+                "eqtl_mwn": None
+                if self.mwn_ctrl is None
+                else self.mwn_ctrl.state_dict(),
             }
             path = f"{self.out_dir}/last.ckpt"
             torch.save(state, f"{path}.tmp")
@@ -870,6 +936,10 @@ class SeqNNModule(pl.LightningModule):
         self.saved_best_files = list(s["saved_best_files"])
         self.last_epoch = s["last_epoch"]
         self._global_step = s["global_step"]
+        if self.mwn_ctrl is not None:
+            if s.get("eqtl_mwn") is None:
+                raise ValueError("eqtl_mwn run resumed from a checkpoint without eqtl_mwn state")
+            self.mwn_ctrl.load_state_dict(s["eqtl_mwn"])
         local = None
         if s["world_size"] == world:
             if "ranks" in s:
@@ -925,7 +995,11 @@ class SeqNNModule(pl.LightningModule):
             print("warning: RNG states not restored (world size changed)")
         if self.trainer.is_global_zero:
             # drop rows written after the checkpoint (a preempted epoch reruns)
-            truncate_logs(self.out_dir, self._start_epoch)
+            truncate_logs(
+                self.out_dir,
+                self._start_epoch,
+                global_step_limit=None if s["epoch_done"] else s["global_step"],
+            )
             print(
                 f"resumed from {path}: epoch {self._start_epoch}"
                 + (f", step {self._pending[1]} of it" if self._pending else "")

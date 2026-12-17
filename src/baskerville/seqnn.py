@@ -892,7 +892,13 @@ class SeqNNMod(nn.Module):
         return block_module(**block_args)
 
     def forward(
-        self, x, hi=0, di=None, gene_out_mask=None, gene_presence=None
+        self,
+        x,
+        hi=0,
+        di=None,
+        gene_out_mask=None,
+        gene_presence=None,
+        return_trunk: bool = False,
     ) -> ModelOutput:
         """Forward pass with species-specific heads.
 
@@ -962,6 +968,8 @@ class SeqNNMod(nn.Module):
             else:
                 x = block(x)
 
+        trunk_out = x
+
         # Process heads for each species
         coverage_preds = []
         gene_preds = []
@@ -1009,7 +1017,10 @@ class SeqNNMod(nn.Module):
                 torch.cat(gene_preds, dim=1) if len(gene_preds) > 1 else gene_preds[0]
             )
 
-        return ModelOutput(coverage=coverage_pred, gene=gene_pred)
+        out = ModelOutput(coverage=coverage_pred, gene=gene_pred)
+        if return_trunk:
+            return out, trunk_out
+        return out
 
 
 class _RowWriter:

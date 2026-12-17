@@ -32,6 +32,7 @@ import torch.distributed as dist
 from baskerville import dataset, loss_weights, metrics
 from baskerville.lightning import science
 from baskerville.lightning.data import GlobalBatchSampler, ShardedEvalSampler
+from baskerville.eqtl_class_steering import EqtlClassSteering
 from baskerville.region_steering import RegionSteering
 from baskerville.types import BatchData
 
@@ -119,11 +120,15 @@ def truncate_epoch_log(path: str, limit: int) -> None:
             f.writelines(keep)
 
 
-def truncate_logs(out_dir: str, limit: int) -> None:
-    """Drop what was logged for epochs >= limit (log.txt, metrics.tsv, deviation_loss.tsv)."""
+def truncate_logs(out_dir: str, limit: int, step_limit: int | None = None) -> None:
+    """Drop what was logged for epochs >= limit (log.txt, metrics.tsv, deviation_loss.tsv,
+    steering_epoch.tsv) and, when ``step_limit`` is given, steering.tsv rows with step >= step_limit."""
     truncate_epoch_log(f"{out_dir}/log.txt", limit)
     truncate_log(f"{out_dir}/metrics.tsv", "epoch", limit)
     truncate_log(f"{out_dir}/deviation_loss.tsv", "epoch", limit)
+    truncate_log(f"{out_dir}/steering_epoch.tsv", "epoch", limit)
+    if step_limit is not None:
+        truncate_log(f"{out_dir}/steering.tsv", "step", step_limit)
 
 
 def truncate_log(path: str, column: str, limit: int) -> None:
@@ -253,6 +258,8 @@ class SeqNNModule(pl.LightningModule):
             p, self.train_data, device, out
         )
         self.__dict__["dev_module"] = dev_module
+        if p.get("region_steering") and p.get("eqtl_class_steering"):
+            raise ValueError("region_steering and eqtl_class_steering are mutually exclusive")
         if p.get("region_steering"):
             if self.trainer.world_size != 1:
                 raise ValueError("region_steering supports one device")
@@ -267,6 +274,23 @@ class SeqNNModule(pl.LightningModule):
                 lw_di,
                 self.train_data[lw_di],
                 self.steer_data,
+                p,
+                device,
+                out,
+            )
+        elif p.get("eqtl_class_steering"):
+            if self.trainer.world_size != 1:
+                raise ValueError("eqtl_class_steering supports one device")
+            lw_di = loss_weights.weighted_dataset(
+                p.get("loss_weights"), len(self.train_data)
+            )
+            if lw_di is None:
+                raise ValueError("eqtl_class_steering needs loss_weights.bin_classes")
+            self.steering = EqtlClassSteering(
+                p["eqtl_class_steering"],
+                self.lw,
+                lw_di,
+                self.train_data[lw_di],
                 p,
                 device,
                 out,
@@ -459,13 +483,19 @@ class SeqNNModule(pl.LightningModule):
             device=device, dtype=torch.float32
         )
         labels, bin_w, sample_w = science.batch_loss_weights(self.lw, di, bd, device)
-        if self.steering is not None and self.steering.due(di, self._global_step):
-            # steer the class table on this batch (current weights), then train with
-            # the updated table
-            self.steering.update(
-                self, x, y, labels, bin_w, sample_w, self._global_step, self.current_epoch
+        if self.steering is not None:
+            is_due = (
+                self.steering.due(di, self._global_step, self.current_epoch)
+                if isinstance(self.steering, EqtlClassSteering)
+                else self.steering.due(di, self._global_step)
             )
-            labels, bin_w, sample_w = science.batch_loss_weights(self.lw, di, bd, device)
+            if is_due:
+                # steer the class table on this batch (current weights), then train with
+                # the updated table
+                self.steering.update(
+                    self, x, y, labels, bin_w, sample_w, self._global_step, self.current_epoch
+                )
+                labels, bin_w, sample_w = science.batch_loss_weights(self.lw, di, bd, device)
         unit_mask = None
         if self.dev_module is not None and bd.unit_mask is not None:
             unit_mask = bd.unit_mask.to(device, non_blocking=True)
@@ -692,6 +722,8 @@ class SeqNNModule(pl.LightningModule):
             self.unimproved += 1
         if rank0:
             self._save_snapshots(ei, improved)
+            if self.steering is not None and hasattr(self.steering, "on_epoch_end"):
+                self.steering.on_epoch_end(self, ei)
 
         for m in self.train_metrics + self.valid_metrics:
             m.reset()
@@ -876,7 +908,7 @@ class SeqNNModule(pl.LightningModule):
         if not os.path.exists(path):
             # a run killed before its first checkpoint starts over
             if self.trainer.is_global_zero:
-                truncate_logs(self.out_dir, 0)
+                truncate_logs(self.out_dir, 0, step_limit=0)
             return
         # on the device: rank states (metric states, buffers) go back where they were
         s = torch.load(path, map_location=self.device, weights_only=False)
@@ -961,7 +993,7 @@ class SeqNNModule(pl.LightningModule):
             print("warning: RNG states not restored (world size changed)")
         if self.trainer.is_global_zero:
             # drop rows written after the checkpoint (a preempted epoch reruns)
-            truncate_logs(self.out_dir, self._start_epoch)
+            truncate_logs(self.out_dir, self._start_epoch, step_limit=self._global_step)
             print(
                 f"resumed from {path}: epoch {self._start_epoch}"
                 + (f", step {self._pending[1]} of it" if self._pending else "")

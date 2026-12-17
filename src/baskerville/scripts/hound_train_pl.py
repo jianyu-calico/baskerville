@@ -124,6 +124,9 @@ def build_datasets(args, params, parser):
             fold=args.fold,
             cross=args.cross,
         )
+    if train_params.get("eqtl_class_steering"):
+        if lw_di is None or class_map is None:
+            parser.error("eqtl_class_steering needs loss_weights.bin_classes")
     return train_data, eval_data, steer_data
 
 

@@ -509,6 +509,30 @@ def project_weights_global(weights, bin_counts, group_tracks, lo: float, hi: flo
     return out.reshape(shape)
 
 
+def project_weights_global_pinned(
+    weights, bin_counts, group_tracks, lo: float, hi: float, pinned_classes=()
+):
+    """Like ``project_weights_global``, but keep every row index in ``pinned_classes``
+    pinned at exact weight 1.0 while projecting the remaining rows onto [lo, hi] so the
+    global mean over ALL training (bin, track) pairs (pinned + free) equals 1.0."""
+    out = np.array(weights, dtype=np.float64, copy=True)
+    pinned = np.zeros(out.shape[0], dtype=bool)
+    for c in pinned_classes:
+        pinned[int(c)] = True
+        out[int(c), :] = 1.0
+    free = ~pinned
+    if not free.any():
+        return out
+    out[free, :] = project_weights_global(
+        out[free, :],
+        np.asarray(bin_counts, dtype=float)[free],
+        np.asarray(group_tracks, dtype=float),
+        lo,
+        hi,
+    )
+    return out
+
+
 def bed_keys(bed) -> set:
     """The (chrom, start, end) rows of a BED file (extra columns ignored)."""
     table = pd.read_csv(bed, sep="\t", header=None, usecols=[0, 1, 2], comment="#")

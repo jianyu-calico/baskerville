@@ -381,6 +381,8 @@ class Trainer:
             raise ValueError("loss_weights.normalize other than group needs hound_train_pl")
         if self.params.get("region_steering"):
             raise ValueError("region_steering needs hound_train_pl")
+        if self.params.get("eqtl_class_steering"):
+            raise ValueError("eqtl_class_steering needs hound_train_pl")
         self.hook = (
             hook if hook is not None else loss_weights.load_hook(config.get("hook"))
         )

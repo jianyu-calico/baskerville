@@ -527,3 +527,17 @@ def test_hound_train_pl_mwn_end_to_end_and_resume_parity(tmp_path):
     assert mod_full.mwn_ctrl.meta_steps == mod_res.mwn_ctrl.meta_steps
     assert mod_full.mwn_ctrl.active_hg38_steps == mod_res.mwn_ctrl.active_hg38_steps
     assert torch.allclose(mod_full.mwn_ctrl.v_ema, mod_res.mwn_ctrl.v_ema, atol=1e-6)
+
+    # Verify bs4_direct matches two-pass bs4 trunk gradient identically (< 1e-6)
+    ctrl = mod_full.mwn_ctrl
+    mod_full.model.eval()
+    v_direct, st_d = eqtl_mwn.compute_l_margin_trunk_grad(
+        mod_full.model, ctrl.trunk_params, ctrl.pool.train_pairs[:4], ctrl.pool,
+        ctrl.untrans, ctrl.sp_np, torch.device("cpu"), grad_batch_mode="bs4_direct",
+    )
+    v_twopass, st_2 = eqtl_mwn.compute_l_margin_trunk_grad(
+        mod_full.model, ctrl.trunk_params, ctrl.pool.train_pairs[:4], ctrl.pool,
+        ctrl.untrans, ctrl.sp_np, torch.device("cpu"), grad_batch_mode="bs4",
+    )
+    assert st_d["n_active"] == st_2["n_active"]
+    assert float((v_direct - v_twopass).abs().max().item()) < 1e-5

@@ -749,6 +749,76 @@ def compute_l_margin_trunk_grad(
             "v_norm": 0.0,
         }
 
+    # Single-pass direct bs4 mode: 1 forward per pair (halves eager IEEE fp32 forwards on B200!)
+    if grad_batch_mode == "bs4_direct":
+        losses = []
+        sign_ok = 0
+        abs_s = []
+        n_active = 0
+        n_succeeded = 0
+        n_capped = 0
+        L_out = pool.target_length
+        for pair, xr, xa in pair_seqs:
+            ti_t = torch.as_tensor(pair.track_idx, device=device, dtype=torch.long)
+            ti_sp_t = torch.as_tensor(sp_np[pair.track_idx], device=device, dtype=torch.long)
+            bi_t = torch.as_tensor(pair.exon_bins, device=device, dtype=torch.long)
+            bi_flip_t = torch.as_tensor(L_out - 1 - pair.exon_bins, device=device, dtype=torch.long)
+            w_t = torch.as_tensor(pair.track_weights, device=device, dtype=torch.float32)
+
+            x4 = torch.stack(
+                [xr, xa, dna.torch_rc(xr[None])[0], dna.torch_rc(xa[None])[0]], dim=0
+            ).to(device=device, dtype=torch.float32)
+            with torch.enable_grad():
+                cov4 = model(x4, hi, di=model_di).coverage.float()
+                y_ref_sub = 0.5 * (
+                    cov4[0].index_select(0, ti_t).index_select(1, bi_t)
+                    + cov4[2].index_select(0, ti_sp_t).index_select(1, bi_flip_t)
+                )
+                y_alt_sub = 0.5 * (
+                    cov4[1].index_select(0, ti_t).index_select(1, bi_t)
+                    + cov4[3].index_select(0, ti_sp_t).index_select(1, bi_flip_t)
+                )
+                u_ref = untrans.apply(y_ref_sub, ti_t)
+                u_alt = untrans.apply(y_alt_sub, ti_t)
+                rna_ref_t = (torch.log2(torch.clamp(u_ref.sum(dim=1), min=0.0) + 1.0) * w_t).sum()
+                rna_alt_t = (torch.log2(torch.clamp(u_alt.sum(dim=1), min=0.0) + 1.0) * w_t).sum()
+                s_hat_t = rna_alt_t - rna_ref_t
+                s_hat = float(s_hat_t.detach().item())
+                signed = pair.sign_y * s_hat
+                raw_margin = margin - signed
+                losses.append(min(max(raw_margin, 0.0), cap))
+                abs_s.append(abs(s_hat))
+                if signed > 0.0:
+                    sign_ok += 1
+                if raw_margin <= 0.0:
+                    n_succeeded += 1
+                elif raw_margin >= cap:
+                    n_capped += 1
+                else:
+                    n_active += 1
+                    scalar = (-pair.sign_y / float(n_valid)) * s_hat_t
+                    grads = torch.autograd.grad(scalar, trunk_params, allow_unused=True)
+                    g_flat = torch.cat(
+                        [
+                            (torch.zeros_like(p) if g is None else g).float().reshape(-1)
+                            for g, p in zip(grads, trunk_params)
+                        ]
+                    )
+                    v_acc.add_(g_flat)
+                    del scalar, grads, g_flat
+            del x4, cov4, y_ref_sub, y_alt_sub, u_ref, u_alt, rna_ref_t, rna_alt_t, s_hat_t
+
+        return v_acc, {
+            "n_valid": n_valid,
+            "n_active": n_active,
+            "n_succeeded": n_succeeded,
+            "n_capped": n_capped,
+            "mean_loss": float(np.mean(losses)),
+            "sign_agree": float(sign_ok / n_valid),
+            "mean_abs_s": float(np.mean(abs_s)),
+            "v_norm": float(v_acc.norm().item()),
+        }
+
     # Pass 1 (no_grad): score REF & ALT in batches to compute s_hat and filter active pairs
     all_seqs: list[torch.Tensor] = []
     for _, xr, xa in pair_seqs:
@@ -1030,10 +1100,11 @@ class EqtlMWNController:
         self.bin_factor = int(self.cfg.get("bin_factor", 4))
         self.fwd_bs = int(self.cfg.get("eqtl_fwd_bs", 4))
         self.val_fwd_bs = int(self.cfg.get("val_eqtl_fwd_bs", 8))
-        self.grad_batch_mode = str(self.cfg.get("eqtl_grad_batch_mode", "bs4"))
+        self.grad_batch_mode = str(self.cfg.get("eqtl_grad_batch_mode", "bs4_direct"))
         self.fdcheck_steps = int(self.cfg.get("fdcheck_steps", 1))
         self.require_ieee_triton = bool(self.cfg.get("require_ieee_triton", True))
         self.eval_fold1_eqtl = bool(self.cfg.get("eval_fold1_eqtl", True))
+        self.eval_fold1_eqtl_every = int(self.cfg.get("eval_fold1_eqtl_every", 1))
         self.seed = int(self.cfg.get("seed", train_params.get("seed", 1)))
 
         targets_df = getattr(train_dataset, "targets_df", None)
@@ -1508,7 +1579,16 @@ class EqtlMWNController:
             self._append_tsv(os.path.join(self.out_dir, "mwn_diag_regions.tsv"), reg_row)
 
         # 3. Read-only fold 1 distal eQTL monitor (model is already in eval mode at epoch end!)
-        if self.eval_fold1_eqtl and self.pool.val_pairs:
+        run_f1 = (
+            self.eval_fold1_eqtl
+            and bool(self.pool.val_pairs)
+            and (
+                epoch == 0
+                or epoch == module.train_epochs_max - 1
+                or (epoch % max(self.eval_fold1_eqtl_every, 1) == 0)
+            )
+        )
+        if run_f1:
             with strict_fp32_context(self.device.type, require_ieee_triton=self.require_ieee_triton):
                 f1_stats = evaluate_eqtl_pool_readonly(
                     module.model,

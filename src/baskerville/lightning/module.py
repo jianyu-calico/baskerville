@@ -29,7 +29,7 @@ import pytorch_lightning as pl
 import torch
 import torch.distributed as dist
 
-from baskerville import dataset, metrics
+from baskerville import dataset, eqtl_aux as eqtl_aux_mod, metrics
 from baskerville.lightning import science
 from baskerville.lightning.data import GlobalBatchSampler, ShardedEvalSampler
 from baskerville.types import BatchData
@@ -119,10 +119,11 @@ def truncate_epoch_log(path: str, limit: int) -> None:
 
 
 def truncate_logs(out_dir: str, limit: int) -> None:
-    """Drop what was logged for epochs >= limit (log.txt, metrics.tsv, deviation_loss.tsv)."""
+    """Drop what was logged for epochs >= limit (log.txt, metrics.tsv, deviation_loss.tsv, eqtl_aux.tsv)."""
     truncate_epoch_log(f"{out_dir}/log.txt", limit)
     truncate_log(f"{out_dir}/metrics.tsv", "epoch", limit)
     truncate_log(f"{out_dir}/deviation_loss.tsv", "epoch", limit)
+    truncate_log(f"{out_dir}/eqtl_aux.tsv", "epoch", limit)
 
 
 def truncate_log(path: str, column: str, limit: int) -> None:
@@ -212,6 +213,7 @@ class SeqNNModule(pl.LightningModule):
         self.__dict__["train_model"] = train_model
         self.__dict__["dev_module"] = None
         self.__dict__["qmap_fns"] = None  # built in setup() on the device
+        self.__dict__["eqtl_aux"] = None  # built in setup() on the device
         self.qmap_weight = [0] * self.num_datasets
 
         # training state saved in the resume checkpoint
@@ -226,7 +228,8 @@ class SeqNNModule(pl.LightningModule):
         self._epoch_done = True
         self._dataset_batches = [0] * self.num_datasets
         self._dev_sums = [0.0, 0.0, 0]
-        self._pending = None  # mid-epoch resume: (epoch, position, batches, dev sums)
+        self._eqtl_epoch_sums = [0.0, 0.0, 0.0, 0.0, 0, 0]
+        self._pending = None  # mid-epoch resume: (epoch, position, batches, dev sums, eqtl sums)
 
     # -- setup ---------------------------------------------------------------------
 
@@ -253,6 +256,40 @@ class SeqNNModule(pl.LightningModule):
         if qmap_fns is not None and p.get("compile", False):
             qmap_fns = [torch.compile(fn, dynamic=False) for fn in qmap_fns]
         self.__dict__["qmap_fns"] = qmap_fns
+        aux_cfg = p.get("eqtl_aux")
+        if aux_cfg and aux_cfg.get("enabled", True):
+            if self.trainer.world_size > 1:
+                raise ValueError(
+                    "eqtl_aux currently supports single-device (--devices 1) runs only"
+                )
+            aux_di = int(aux_cfg.get("dataset", 0))
+            if not (0 <= aux_di < len(self.train_data)) or aux_di >= len(self.eval_data):
+                raise ValueError(f"eqtl_aux.dataset={aux_di} out of range")
+            aux_obj = eqtl_aux_mod.EqtlAuxObjective(
+                self.train_data[aux_di],
+                self.eval_data[aux_di],
+                aux_cfg,
+                device=device,
+            )
+            self.__dict__["eqtl_aux"] = aux_obj
+            if out is not None:
+                with open(f"{out}/eqtl_aux_setup.json", "w") as f:
+                    json.dump(
+                        {
+                            "config": aux_cfg,
+                            "train_splits": aux_obj.train_splits,
+                            "valid_splits": aux_obj.valid_splits,
+                            "forbidden_splits": sorted(aux_obj.forbidden_splits),
+                            "train_counts": aux_obj.train_counts,
+                            "valid_counts": aux_obj.valid_counts,
+                            "train_eval_units": len(aux_obj.train_eval_units),
+                            "train_eval_pairs": sum(
+                                len(u.pairs) for u in aux_obj.train_eval_units
+                            ),
+                        },
+                        f,
+                        indent=2,
+                    )
         self._init_metrics(device)
         world = self.trainer.world_size
         for di, ed in enumerate(self.eval_data):
@@ -421,11 +458,18 @@ class SeqNNModule(pl.LightningModule):
         self._t0 = time.time()
         self._epoch_done = False
         if self._pending is not None and self._pending[0] == self.current_epoch:
-            _, self._epoch_step, self._dataset_batches, self._dev_sums = self._pending
+            (
+                _,
+                self._epoch_step,
+                self._dataset_batches,
+                self._dev_sums,
+                self._eqtl_epoch_sums,
+            ) = self._pending
         else:
             self._epoch_step = 0
             self._dataset_batches = [0] * self.num_datasets
             self._dev_sums = [0.0, 0.0, 0]
+            self._eqtl_epoch_sums = [0.0, 0.0, 0.0, 0.0, 0, 0]
         self._pending = None
 
     def training_step(self, batch, batch_idx):
@@ -443,6 +487,22 @@ class SeqNNModule(pl.LightningModule):
 
         opt = self.optimizers()
         opt.zero_grad()
+        if self.eqtl_aux is not None and self.eqtl_aux.should_step(di):
+            aux_st = self.eqtl_aux.backward_step(
+                self.model, model_di=self.model_di
+            )
+            gn = (
+                eqtl_aux_mod.trunk_grad_norm(self.model)
+                if self.eqtl_aux.lam > 0.0
+                else 0.0
+            )
+            n_p = aux_st["n_pairs"]
+            self._eqtl_epoch_sums[0] += aux_st["l_margin"] * n_p
+            self._eqtl_epoch_sums[1] += aux_st["sign_agree"] * n_p
+            self._eqtl_epoch_sums[2] += aux_st["active_frac"] * n_p
+            self._eqtl_epoch_sums[3] += gn
+            self._eqtl_epoch_sums[4] += n_p
+            self._eqtl_epoch_sums[5] += 1
         with torch.autocast(device_type=self.dev_type, dtype=self.mix_dtype):
             yh = self.train_model(
                 x,
@@ -599,6 +659,32 @@ class SeqNNModule(pl.LightningModule):
         self.model.eval()
         with torch.no_grad():
             n_eval = self._validate(ei)
+        eqtl_eval = None
+        if self.eqtl_aux is not None:
+            tr_eqtl, va_eqtl = self.eqtl_aux.evaluate_train_and_valid(
+                self.model, model_di=self.model_di
+            )
+            eqtl_improved = va_eqtl["l_margin"] < self.eqtl_aux.best_valid_l_margin
+            if eqtl_improved:
+                self.eqtl_aux.best_valid_l_margin = va_eqtl["l_margin"]
+                self.eqtl_aux.best_valid_epoch = ei
+                if rank0:
+                    self._atomic_save_state(f"{self.out_dir}/model_best_eqtl.pth")
+                    with open(f"{self.out_dir}/eqtl_aux_best.json", "w") as f:
+                        json.dump(
+                            {
+                                "epoch": ei,
+                                "valid_l_margin": va_eqtl["l_margin"],
+                                "valid_sign_agree": va_eqtl["sign_agree"],
+                                "valid_spearman": va_eqtl["spearman"],
+                                "train_eval_l_margin": tr_eqtl["l_margin"],
+                                "train_eval_sign_agree": tr_eqtl["sign_agree"],
+                                "train_eval_spearman": tr_eqtl["spearman"],
+                            },
+                            f,
+                            indent=2,
+                        )
+            eqtl_eval = (tr_eqtl, va_eqtl, eqtl_improved)
         gc.collect()
 
         # metrics (computed on every rank: their states are reduced over ranks)
@@ -656,6 +742,8 @@ class SeqNNModule(pl.LightningModule):
         improved = self.trainer.strategy.broadcast(improved, src=0)
         if rank0:
             self._write_epoch(ei, lines, table_rows, dev_row, improved)
+            if eqtl_eval is not None:
+                self._write_eqtl_aux(ei, eqtl_eval[0], eqtl_eval[1], eqtl_eval[2])
         if improved:
             self.unimproved = 0
             self.valid_best = stat
@@ -707,6 +795,79 @@ class SeqNNModule(pl.LightningModule):
                 if new:
                     f.write("epoch\tcoverage_loss\tdeviation_loss\tlambda\tdev_share\n")
                 f.write(dev_row)
+
+    def _write_eqtl_aux(self, ei: int, tr_st: dict, va_st: dict, improved: bool) -> None:
+        log_file = f"{self.out_dir}/eqtl_aux.tsv"
+        new = not os.path.exists(log_file)
+        s0, s1, s2, gn_sum, n_p, n_st = self._eqtl_epoch_sums
+        tr_step_l = s0 / n_p if n_p > 0 else float("nan")
+        tr_step_sign = s1 / n_p if n_p > 0 else float("nan")
+        tr_step_act = s2 / n_p if n_p > 0 else float("nan")
+        tr_step_gn = gn_sum / n_st if n_st > 0 else float("nan")
+        cols = [
+            "epoch",
+            "lambda",
+            "aux_steps",
+            "aux_pairs",
+            "step_l_margin",
+            "step_sign",
+            "step_active",
+            "step_trunk_gn",
+            "train_n",
+            "train_l_margin",
+            "train_sign",
+            "train_spearman",
+            "train_med_abs_s",
+            "train_active",
+            "valid_n",
+            "valid_l_margin",
+            "valid_sign",
+            "valid_spearman",
+            "valid_med_abs_s",
+            "valid_active",
+            "valid_sat_lo",
+            "valid_sat_hi",
+            "eval_sec",
+            "best_eqtl",
+        ]
+        vals = [
+            f"{ei}",
+            f"{self.eqtl_aux.lam:.6g}",
+            f"{int(n_st)}",
+            f"{int(n_p)}",
+            f"{tr_step_l:.6g}",
+            f"{tr_step_sign:.6g}",
+            f"{tr_step_act:.6g}",
+            f"{tr_step_gn:.6g}",
+            f"{tr_st['n']}",
+            f"{tr_st['l_margin']:.6g}",
+            f"{tr_st['sign_agree']:.6g}",
+            f"{tr_st['spearman']:.6g}",
+            f"{tr_st['med_abs_s']:.6g}",
+            f"{tr_st['active_frac']:.6g}",
+            f"{va_st['n']}",
+            f"{va_st['l_margin']:.6g}",
+            f"{va_st['sign_agree']:.6g}",
+            f"{va_st['spearman']:.6g}",
+            f"{va_st['med_abs_s']:.6g}",
+            f"{va_st['active_frac']:.6g}",
+            f"{va_st['sat_lo_frac']:.6g}",
+            f"{va_st['sat_hi_frac']:.6g}",
+            f"{tr_st['eval_sec'] + va_st['eval_sec']:.2f}",
+            f"{int(improved)}",
+        ]
+        with open(log_file, "a") as f:
+            if new:
+                f.write("\t".join(cols) + "\n")
+            f.write("\t".join(vals) + "\n")
+        print(
+            f"[eqtl_aux ep={ei}] "
+            f"train(n={tr_st['n']}): L={tr_st['l_margin']:.5f} sign={tr_st['sign_agree']:.4f} rho={tr_st['spearman']:.4f} | "
+            f"valid_f1(n={va_st['n']}): L={va_st['l_margin']:.5f} sign={va_st['sign_agree']:.4f} rho={va_st['spearman']:.4f} "
+            f"(step_gn={tr_step_gn:.4g}, eval={tr_st['eval_sec'] + va_st['eval_sec']:.1f}s)"
+            + (" *best_eqtl*" if improved else ""),
+            flush=True,
+        )
 
     def _atomic_save_state(self, path: str) -> None:
         tmp = f"{path}.tmp"
@@ -776,6 +937,7 @@ class SeqNNModule(pl.LightningModule):
             "buffers": {k: v.detach().clone() for k, v in self.model.named_buffers()},
             "train_metrics": self.train_metrics,
             "dev_sums": [float(v) for v in self._dev_sums[:2]] + [self._dev_sums[2]],
+            "eqtl_epoch_sums": list(self._eqtl_epoch_sums),
             "dataset_batches": list(self._dataset_batches),
         }
         pending = pending_state_path(self.out_dir, rank)
@@ -820,6 +982,9 @@ class SeqNNModule(pl.LightningModule):
                 "batch_size": self.batch_size,
                 "seed": self.seed,
                 "train_windows_digest": self._train_windows_digests(),
+                "eqtl_aux": None
+                if self.eqtl_aux is None
+                else self.eqtl_aux.state_dict(),
                 "ranks": ranks,
             }
             path = f"{self.out_dir}/last.ckpt"
@@ -845,6 +1010,16 @@ class SeqNNModule(pl.LightningModule):
             # a run killed before its first checkpoint starts over
             if self.trainer.is_global_zero:
                 truncate_logs(self.out_dir, 0)
+                truncate_log(f"{self.out_dir}/eqtl_aux.tsv", "epoch", -1)
+            if (
+                self.eqtl_aux is not None
+                and self.eqtl_aux.eval_before_train
+                and self.trainer.is_global_zero
+            ):
+                tr_eqtl, va_eqtl = self.eqtl_aux.evaluate_train_and_valid(
+                    self.model, model_di=self.model_di
+                )
+                self._write_eqtl_aux(-1, tr_eqtl, va_eqtl, False)
             return
         # on the device: rank states (metric states, buffers) go back where they were
         s = torch.load(path, map_location=self.device, weights_only=False)
@@ -870,6 +1045,8 @@ class SeqNNModule(pl.LightningModule):
         self.saved_best_files = list(s["saved_best_files"])
         self.last_epoch = s["last_epoch"]
         self._global_step = s["global_step"]
+        if self.eqtl_aux is not None and s.get("eqtl_aux") is not None:
+            self.eqtl_aux.load_state_dict(s["eqtl_aux"])
         local = None
         if s["world_size"] == world:
             if "ranks" in s:
@@ -909,6 +1086,7 @@ class SeqNNModule(pl.LightningModule):
                 s["position"],
                 local["dataset_batches"],
                 local["dev_sums"],
+                local.get("eqtl_epoch_sums", [0.0, 0.0, 0.0, 0.0, 0, 0]),
             )
             self.train_metrics = local["train_metrics"]
         # start Lightning's epoch loop at _start_epoch, as a fresh (not restarting) run

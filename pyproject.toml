@@ -105,6 +105,7 @@ where = ["src"]
 include = ["baskerville*", "gcprunner*"]
 
 [tool.setuptools.package-data]
+baskerville = ["otf_rle6_kernels.c"]
 gcprunner = ["entry.sh"]
 
 [tool.pytest.ini_options]

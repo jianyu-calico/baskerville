@@ -21,7 +21,7 @@ import sys
 import numpy as np
 import torch
 
-from baskerville import dataset, loss_weights, seqnn
+from baskerville import dataset, loss_weights, otf_rle6, seqnn
 from baskerville.scripts.hound_train import early_stop_subset, restrict_train_windows
 
 MULTI_GPU_LR_RULES = ("sqrt", "none")
@@ -45,14 +45,30 @@ def parse_args(argv=None):
         action="store_true",
         help="resume a checkpoint written with a different number of devices",
     )
+    parser.add_argument(
+        "--otf_rle6_dirs",
+        nargs="+",
+        default=None,
+        help="opt-in Pos-Major 1 bp RLE6 store dirs (one per data_dir)",
+    )
     parser.add_argument("params_file")
     parser.add_argument("data_dirs", nargs="+")
     return parser, parser.parse_args(argv)
 
 
-def build_datasets(args, params, parser):
+def build_datasets(args, params, parser, num_folds: int | None = None):
     """Train / eval datasets as hound_train builds them (no --whole, no meta set)."""
     train_params = params["train"]
+    otf_cfg = train_params.get("otf_rle6") or {}
+    use_otf = bool(otf_cfg.get("enabled", False)) or (args.otf_rle6_dirs is not None)
+    if use_otf:
+        store_dirs = args.otf_rle6_dirs or otf_cfg.get("store_dirs")
+        fastas = otf_cfg.get("fastas")
+        if not store_dirs or len(store_dirs) != len(args.data_dirs):
+            parser.error("otf_rle6 requires one store_dir per data_dir")
+        if not fastas or len(fastas) != len(args.data_dirs):
+            parser.error("otf_rle6 requires train.otf_rle6.fastas (one per data_dir)")
+        umap_beds = otf_cfg.get("umap_beds") or [None] * len(args.data_dirs)
     extra_crop_bp = train_params.get("extra_crop_bp", None)
     extra_crop_bins = train_params.get("extra_crop_bins", None)
     lw = train_params.get("loss_weights", {}) or {}
@@ -77,28 +93,65 @@ def build_datasets(args, params, parser):
     train_data, eval_data = [], []
     for di, data_dir in enumerate(args.data_dirs):
         ds_class_map = class_map if di == lw_di else None
-        train_data.append(
-            dataset.SeqDataset(
+        if use_otf:
+            train_data.append(
+                otf_rle6.PosMajorRLE6Dataset(
+                    data_dir,
+                    store_dir=store_dirs[di],
+                    fasta_path=fastas[di],
+                    split_label="train",
+                    mode="train",
+                    fold=args.fold,
+                    cross=args.cross,
+                    num_folds=num_folds,
+                    umap_bed=umap_beds[di],
+                    do_umap=bool(otf_cfg.get("do_umap", True)),
+                    do_round3=bool(otf_cfg.get("do_round3", False)),
+                    extra_crop_bp=extra_crop_bp,
+                    extra_crop_bins=extra_crop_bins,
+                    class_map=ds_class_map,
+                    unit_map=unit_map,
+                )
+            )
+            if args.fold is not None and num_folds is not None:
+                splits = dataset.compute_fold_splits(num_folds, args.fold, args.cross)
+                valid_split_label = f"fold{splits['valid']}"
+                valid_fold_arg = None
+            else:
+                valid_split_label = "valid"
+                valid_fold_arg = args.fold
+            valid = dataset.SeqDataset(
                 data_dir,
-                split_label="train",
-                mode="train",
-                class_map=ds_class_map,
-                unit_map=unit_map,
+                split_label=valid_split_label,
+                mode="eval",
+                extra_crop_bp=extra_crop_bp,
+                extra_crop_bins=extra_crop_bins,
+                fold=valid_fold_arg,
+                cross=args.cross,
+            )
+        else:
+            train_data.append(
+                dataset.SeqDataset(
+                    data_dir,
+                    split_label="train",
+                    mode="train",
+                    class_map=ds_class_map,
+                    unit_map=unit_map,
+                    extra_crop_bp=extra_crop_bp,
+                    extra_crop_bins=extra_crop_bins,
+                    fold=args.fold,
+                    cross=args.cross,
+                )
+            )
+            valid = dataset.SeqDataset(
+                data_dir,
+                split_label="valid",
+                mode="eval",
                 extra_crop_bp=extra_crop_bp,
                 extra_crop_bins=extra_crop_bins,
                 fold=args.fold,
                 cross=args.cross,
             )
-        )
-        valid = dataset.SeqDataset(
-            data_dir,
-            split_label="valid",
-            mode="eval",
-            extra_crop_bp=extra_crop_bp,
-            extra_crop_bins=extra_crop_bins,
-            fold=args.fold,
-            cross=args.cross,
-        )
         eval_data.append(early_stop_subset(valid, train_params))
     return train_data, eval_data
 
@@ -118,16 +171,21 @@ def main(argv=None):
     ):
         raise RuntimeError("BASKERVILLE_REQUIRE_CUDA=1 but no CUDA device is available")
 
-    num_folds = dataset.discover_num_folds(args.data_dirs[0])
-    if num_folds is not None and args.fold is None:
-        parser.error("data dir has fold*.zarr; --fold is required")
-    if num_folds is None and args.fold is not None:
-        parser.error("--fold given but the data dir has no fold*.zarr")
-
     os.makedirs(args.out_dir, exist_ok=True)
     with open(args.params_file) as f:
         params = json.load(f)
     train_params = params["train"]
+    otf_cfg = train_params.get("otf_rle6") or {}
+    use_otf = bool(otf_cfg.get("enabled", False)) or (args.otf_rle6_dirs is not None)
+
+    if use_otf:
+        num_folds = otf_rle6.discover_num_folds_from_bed(args.data_dirs[0])
+    else:
+        num_folds = dataset.discover_num_folds(args.data_dirs[0])
+    if num_folds is not None and args.fold is None:
+        parser.error("data dir has folds; --fold is required")
+    if num_folds is None and args.fold is not None:
+        parser.error("--fold given but the data dir has no folds")
 
     if args.devices > 1:
         rule = train_params.get("multi_gpu_lr_rule")
@@ -179,7 +237,7 @@ def main(argv=None):
         np.random.seed(seed)
         torch.manual_seed(seed)
 
-    train_data, eval_data = build_datasets(args, params, parser)
+    train_data, eval_data = build_datasets(args, params, parser, num_folds=num_folds)
     restrict_train_windows(
         train_data, train_params, args.out_dir if rank0 else os.devnull
     )

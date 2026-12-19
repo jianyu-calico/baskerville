@@ -372,6 +372,9 @@ class SeqNNModule(pl.LightningModule):
         # sees the same remaining batches, and neither run's order is reproducible.
         in_order = bool(self.p.get("loader_in_order", True))
         extra = {"in_order": False} if (not in_order and self.num_workers > 0) else {}
+        pf = self.p.get("prefetch_factor")
+        if pf is not None and self.num_workers > 0:
+            extra["prefetch_factor"] = int(pf)
         extra.update(self._worker_init(self.num_workers))
         # own generator: creating iterators must not draw from the global RNG
         self._train_loader = torch.utils.data.DataLoader(
@@ -419,6 +422,8 @@ class SeqNNModule(pl.LightningModule):
         if self.schedule == "free":
             self._raw_optimizer().train()
         self._t0 = time.time()
+        self._t_prev_batch_end = None
+        self._timing_buf: list[tuple[float, float, float]] = []
         self._epoch_done = False
         if self._pending is not None and self._pending[0] == self.current_epoch:
             _, self._epoch_step, self._dataset_batches, self._dev_sums = self._pending
@@ -429,6 +434,13 @@ class SeqNNModule(pl.LightningModule):
         self._pending = None
 
     def training_step(self, batch, batch_idx):
+        log_timing = bool(self.p.get("log_step_timing", False))
+        t_step_start = time.perf_counter() if log_timing else 0.0
+        data_wait_ms = (
+            (t_step_start - self._t_prev_batch_end) * 1000.0
+            if (log_timing and self._t_prev_batch_end is not None)
+            else -1.0
+        )
         di_tensor, bd = batch
         di = int(di_tensor[0])
         device = self.device
@@ -492,6 +504,33 @@ class SeqNNModule(pl.LightningModule):
             self.scheduler.step()
         self._epoch_step += 1
         self._global_step += 1
+        if log_timing:
+            t_step_end = time.perf_counter()
+            compute_ms = (t_step_end - t_step_start) * 1000.0
+            step_ms = (
+                (t_step_end - self._t_prev_batch_end) * 1000.0
+                if self._t_prev_batch_end is not None
+                else compute_ms
+            )
+            self._t_prev_batch_end = t_step_end
+            if data_wait_ms >= 0.0:
+                self._timing_buf.append((step_ms, data_wait_ms, compute_ms))
+            if self.trainer.is_global_zero and len(self._timing_buf) >= 100:
+                tpath = f"{self.out_dir}/step_timing.tsv"
+                write_hdr = not os.path.exists(tpath)
+                arr = np.asarray(self._timing_buf, dtype=np.float64)
+                with open(tpath, "a") as tf:
+                    if write_hdr:
+                        tf.write(
+                            "epoch\tglobal_step\tn\tstep_ms_mean\tstep_ms_p50\tstep_ms_p95\t"
+                            "data_wait_ms_mean\tdata_wait_ms_p50\tcompute_ms_mean\n"
+                        )
+                    tf.write(
+                        f"{self.current_epoch}\t{self._global_step}\t{len(arr)}\t"
+                        f"{arr[:,0].mean():.3f}\t{np.median(arr[:,0]):.3f}\t{np.percentile(arr[:,0], 95):.3f}\t"
+                        f"{arr[:,1].mean():.3f}\t{np.median(arr[:,1]):.3f}\t{arr[:,2].mean():.3f}\n"
+                    )
+                self._timing_buf.clear()
         self.log("train_loss", loss.detach(), on_step=True, prog_bar=True, logger=True)
         return loss.detach()
 

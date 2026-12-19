@@ -904,41 +904,6 @@ class SeqDatasetTeacher(Dataset):
     def _open_zarr(self):
         """Open zarr stores (called lazily so each DataLoader worker gets its own handles)."""
         self.zarr_data = [zarr.open(zf, mode="r") for zf in self.zarr_files]
-        if self.flank_pad_bp > 0 and self._fasta is None:
-            import pysam  # noqa: PLC0415
-
-            self._fasta = pysam.FastaFile(self.genome_fasta)
-
-    def _read_flanked_sequence(self, idx: int) -> np.ndarray:
-        """Read [row.start - flank_pad_bp, row.end + flank_pad_bp) from genome_fasta,
-        N-padding out-of-bounds chromosome ends and N-masking any base overlapping
-        ``mask_forbidden_labels``."""
-        row = self.seqs_bed.iloc[self.seq_indexes[idx]]
-        chrom = str(row.chrom)
-        w_start = int(row.start) - self.flank_pad_bp
-        w_end = int(row.end) + self.flank_pad_bp
-        seq_indexes = np.full(self.seq_length, self.seq_depth, dtype=np.uint8)
-
-        clen = self._chrom_lengths[chrom]
-        fetch_s = max(0, w_start)
-        fetch_e = min(clen, w_end)
-        if fetch_e > fetch_s:
-            seq_str = self._fasta.fetch(chrom, fetch_s, fetch_e)
-            seq_indexes[fetch_s - w_start : fetch_e - w_start] = _DNA_ASCII_LUT[
-                np.frombuffer(seq_str.encode("ascii"), dtype=np.uint8)
-            ]
-
-        forb = self._forbidden_intervals.get(chrom)
-        if forb is not None:
-            f_starts, f_ends = forb
-            lo = int(np.searchsorted(f_ends, w_start, side="right"))
-            hi = int(np.searchsorted(f_starts, w_end, side="left"))
-            for i in range(lo, hi):
-                ov_s = max(w_start, int(f_starts[i]))
-                ov_e = min(w_end, int(f_ends[i]))
-                if ov_e > ov_s:
-                    seq_indexes[ov_s - w_start : ov_e - w_start] = self.seq_depth
-        return seq_indexes
 
     def __len__(self):
         return self.zarr_cumseqs[-1]

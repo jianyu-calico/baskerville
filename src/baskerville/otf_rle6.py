@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -190,14 +191,23 @@ class TargetMeta:
 def build_shared_dna_by_chrom(
     fasta_path: str, chroms: list[str]
 ) -> dict[str, torch.Tensor]:
-    """Load each needed chromosome into a shared-memory uint8 tensor (0..4)."""
+    """Load each needed chromosome into a uint8 tensor (0..4), using shared memory
+    when /dev/shm has >= 8 GiB free (otherwise read-only COW RAM)."""
+    shm_ok = False
+    try:
+        shm_ok = shutil.disk_usage("/dev/shm").free >= 8 * (1024**3)
+    except OSError:
+        shm_ok = False
     fa = pysam.FastaFile(fasta_path)
     out: dict[str, torch.Tensor] = {}
     try:
         for chrom in sorted(set(chroms)):
             seq_bytes = fa.fetch(chrom).encode("ascii")
             arr = _ASCII_TO_DNA_IDX[np.frombuffer(seq_bytes, dtype=np.uint8)]
-            out[chrom] = torch.from_numpy(np.ascontiguousarray(arr)).share_memory_()
+            t = torch.from_numpy(np.ascontiguousarray(arr))
+            if shm_ok:
+                t = t.share_memory_()
+            out[chrom] = t
     finally:
         fa.close()
     return out

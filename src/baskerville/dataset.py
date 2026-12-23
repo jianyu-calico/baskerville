@@ -151,6 +151,7 @@ class SeqDataset(Dataset):
         cross: int = 0,
         class_map=None,
         unit_map=None,
+        promoter_dropout=None,
     ):
         super().__init__()
         self.data_dir = data_dir
@@ -220,12 +221,15 @@ class SeqDataset(Dataset):
                 self.seqs_bed, self.zarr_files, zarr_seqs
             )
         self.unit_map = unit_map
+        self.promoter_dropout = promoter_dropout
         # zarr example of each dataset index; None = all examples in zarr order
         # (``restrict`` keeps a subset, e.g. a training-window subset)
         self.example_rows = None
         self.unrestricted_seq_indexes = None  # seq_indexes before the first restrict
-        if (class_map or unit_map) is not None and self.seq_indexes is None:
-            raise ValueError(f"class maps need {seqs_bed_file} matching the zarr files")
+        if (class_map or unit_map or promoter_dropout) is not None and self.seq_indexes is None:
+            raise ValueError(
+                f"class maps / promoter_dropout need {seqs_bed_file} matching the zarr files"
+            )
         # sequences.bed rows are the target region (hound_data already removed crop_bp),
         # so only extra output cropping moves the first bin
         self.bin_offset = (self.extra_crop_bins or 0) * self.pool_width
@@ -366,7 +370,7 @@ class SeqDataset(Dataset):
             gene_presence = torch.from_numpy(gene_presence)
             gene_out_mask = torch.from_numpy(gene_out_mask)
 
-        bin_labels = unit_mask = None
+        bin_labels = unit_mask = prom_mask_bins = None
         if self.class_map is not None:
             bin_labels = torch.from_numpy(self.bin_labels(idx))
         if self.unit_map is not None:
@@ -377,8 +381,35 @@ class SeqDataset(Dataset):
             if aug is None:
                 shift = np.random.choice(np.arange(-1, 2))
                 ex_rc = np.random.choice([True, False])
-            else:
+                epoch = None
+            elif len(aug) == 2:
                 shift, ex_rc = aug
+                epoch = None
+            else:
+                shift, ex_rc, epoch = aug
+
+            # per-gene local promoter input dropout (applied pre-shift / pre-RC)
+            if self.promoter_dropout is not None:
+                seq_row_idx = int(self.seq_indexes[idx])
+                row = self.seqs_bed.iloc[seq_row_idx]
+                seq_start = (
+                    int(row.start) - self.data_crop_bp + (self.extra_crop_bp or 0)
+                )
+                bin_start = int(row.start) + self.bin_offset
+                seq_indexes, prom_mask_np = self.promoter_dropout.apply(
+                    seq_indexes,
+                    chrom=str(row.chrom),
+                    seq_start=seq_start,
+                    seq_length=self.seq_length,
+                    bin_start=bin_start,
+                    target_length=self.target_length,
+                    pool_width=self.pool_width,
+                    seq_depth=self.seq_depth,
+                    shift=int(shift),
+                    seq_index=seq_row_idx,
+                    epoch=epoch,
+                )
+                prom_mask_bins = torch.from_numpy(prom_mask_np)
 
             # shift
             seq_indexes = dna.seqi_shift(seq_indexes, shift, self.seq_depth)
@@ -394,6 +425,8 @@ class SeqDataset(Dataset):
                     bin_labels = torch.flip(bin_labels, [0])
                 if unit_mask is not None:
                     unit_mask = torch.flip(unit_mask, [0])
+                if prom_mask_bins is not None:
+                    prom_mask_bins = torch.flip(prom_mask_bins, [0])
 
         # sequence to 1-hot torch
         seq_1hot = np.zeros((self.seq_depth + 1, self.seq_length), dtype="bool")
@@ -413,6 +446,7 @@ class SeqDataset(Dataset):
             ),
             bin_labels=bin_labels,
             unit_mask=unit_mask,
+            prom_mask_bins=prom_mask_bins,
         )
 
 

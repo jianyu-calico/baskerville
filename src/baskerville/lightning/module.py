@@ -245,6 +245,9 @@ class SeqNNModule(pl.LightningModule):
         self.lw = science.setup_loss_weights(
             self.train_data, p.get("loss_weights"), self.loss_label, device, out
         )
+        self.pd_mask = science.setup_promoter_dropout(
+            self.train_data, p.get("promoter_dropout"), self.loss_label, device, out
+        )
         dev_module, self.dev_lambda = science.setup_deviation_loss(
             p, self.train_data, device, out
         )
@@ -352,6 +355,9 @@ class SeqNNModule(pl.LightningModule):
 
     def train_dataloader(self):
         multi = dataset.MultiDataset(self.train_data)
+        pass_epoch = any(
+            getattr(ds, "promoter_dropout", None) is not None for ds in self.train_data
+        )
         self.train_sampler = GlobalBatchSampler(
             multi,
             self.batch_size,
@@ -360,6 +366,7 @@ class SeqNNModule(pl.LightningModule):
             rank=self.global_rank,
             upsampling_rates=self.upsampling_rates,
             mode="train",
+            pass_epoch=pass_epoch,
         )
         self.train_sampler.set_epoch(getattr(self, "_start_epoch", 0))
         if self._pending is not None:
@@ -437,6 +444,9 @@ class SeqNNModule(pl.LightningModule):
             device=device, dtype=torch.float32
         )
         _, bin_w, sample_w = science.batch_loss_weights(self.lw, di, bd, device)
+        bin_w, qmap_bin_w = science.apply_promoter_dropout_mask(
+            self.pd_mask, di, bd, bin_w, device
+        )
         unit_mask = None
         if self.dev_module is not None and bd.unit_mask is not None:
             unit_mask = bd.unit_mask.to(device, non_blocking=True)
@@ -466,6 +476,7 @@ class SeqNNModule(pl.LightningModule):
                 sample_weights=sample_w,
                 qmap_fn=None if self.qmap_fns is None else self.qmap_fns[di],
                 qmap_weight=self.qmap_weight[di],
+                qmap_bin_weights=qmap_bin_w,
                 dev_module=self.dev_module,
                 dev_lambda=self.dev_lambda,
                 unit_mask=unit_mask,

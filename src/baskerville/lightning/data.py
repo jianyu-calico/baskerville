@@ -34,6 +34,7 @@ class GlobalBatchSampler(Sampler):
         rank: int = 0,
         upsampling_rates=None,
         mode: str = "train",
+        pass_epoch: bool = False,
     ):
         if seed is None:
             raise ValueError("GlobalBatchSampler needs a seed")
@@ -46,6 +47,7 @@ class GlobalBatchSampler(Sampler):
         self.rank = rank
         self.upsampling_rates = upsampling_rates or [1] * len(multi_dataset.datasets)
         self.mode = mode
+        self.pass_epoch = bool(pass_epoch)
         self.epoch = 0
         self._resume = None  # (epoch, position)
 
@@ -100,9 +102,17 @@ class GlobalBatchSampler(Sampler):
                 if train
                 else np.zeros(len(batch), int)
             )
-            out.append(
-                [(int(i), int(s), bool(r)) for i, s, r in zip(batch, shifts, rcs)]
-            )
+            if self.pass_epoch:
+                out.append(
+                    [
+                        (int(i), int(s), bool(r), int(epoch))
+                        for i, s, r in zip(batch, shifts, rcs)
+                    ]
+                )
+            else:
+                out.append(
+                    [(int(i), int(s), bool(r)) for i, s, r in zip(batch, shifts, rcs)]
+                )
         return out
 
     def __iter__(self):

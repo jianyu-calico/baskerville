@@ -22,7 +22,7 @@ import torch
 from schedulefree import AdamWScheduleFree
 from torch.optim.lr_scheduler import LambdaLR, LinearLR, SequentialLR
 
-from baskerville import deviation_loss, loss_weights, metrics
+from baskerville import deviation_loss, loss_weights, metrics, promoter_dropout
 from baskerville.trainer import (
     WEIGHTED_LOSSES,
     parse_loss,
@@ -34,6 +34,7 @@ from baskerville.types import BatchData, ModelOutput
 
 __all__ = [
     "LossWeights",
+    "PromoterDropoutLossMask",
     "parse_loss",
     "parse_stop_stat",
     "parse_target_weights",
@@ -302,6 +303,92 @@ def batch_loss_weights(lw: LossWeights, di: int, batch: BatchData, device):
 
 
 @dataclasses.dataclass
+class PromoterDropoutLossMask:
+    """Per-dataset assay-selective loss mask for promoter-dropped bins."""
+
+    track_mask: list  # (T,) float32 tensor (1.0 = masked assay, 0.0 = kept), or None
+    mask_qmap: bool = True
+
+    @property
+    def any(self) -> bool:
+        return any(m is not None for m in self.track_mask)
+
+
+def setup_promoter_dropout(train_data, config, loss: str, device, out_dir=None):
+    """Build per-dataset assay masks for ``train.promoter_dropout``.
+
+    Writes ``promoter_dropout_setup.json`` to ``out_dir`` when given (rank 0)
+    and active. Returns ``PromoterDropoutLossMask``.
+    """
+    config = config or {}
+    pd_di = promoter_dropout.dropout_dataset(config, len(train_data))
+    mask_groups = config.get("mask_loss_groups", ["dnase", "atac", "chip", "cage"])
+    group_by = config.get("group_by", "assay")
+    mask_qmap = bool(config.get("mask_qmap", True))
+    masks = [None] * len(train_data)
+    if pd_di is None:
+        return PromoterDropoutLossMask(masks, mask_qmap=mask_qmap)
+    if loss not in WEIGHTED_LOSSES:
+        raise ValueError(
+            f"promoter_dropout loss masking needs one of {WEIGHTED_LOSSES}, not {loss}"
+        )
+    ds = train_data[pd_di]
+    if getattr(ds, "promoter_dropout", None) is None:
+        raise ValueError(
+            f"promoter_dropout configured for dataset {pd_di} but train_data[{pd_di}] "
+            "was built without promoter_dropout"
+        )
+    m_np = promoter_dropout.masked_track_mask(
+        ds.targets_df, mask_groups, group_by=group_by, strand_pair=ds.strand_pair
+    )
+    if m_np.any():
+        masks[pd_di] = torch.tensor(m_np, dtype=torch.float32, device=device)
+    if out_dir is not None:
+        pd_obj = ds.promoter_dropout
+        with open(f"{out_dir}/promoter_dropout_setup.json", "w") as f:
+            json.dump(
+                {
+                    "dataset": pd_di,
+                    "tss_bed": pd_obj.tss_bed,
+                    "num_intervals": pd_obj.num_intervals,
+                    "p_gene": pd_obj.p_gene,
+                    "radius_bp": pd_obj.radius_bp,
+                    "fill": pd_obj.fill,
+                    "seed": pd_obj.seed,
+                    "group_by": group_by,
+                    "mask_loss_groups": list(mask_groups),
+                    "mask_qmap": mask_qmap,
+                    "num_tracks_total": int(len(m_np)),
+                    "num_tracks_masked": int((m_np > 0).sum()),
+                    "num_tracks_unmasked": int((m_np == 0).sum()),
+                },
+                f,
+                indent=2,
+            )
+    return PromoterDropoutLossMask(masks, mask_qmap=mask_qmap)
+
+
+def apply_promoter_dropout_mask(
+    pd_mask: PromoterDropoutLossMask, di: int, batch: BatchData, bin_w, device
+):
+    """Combine promoter-dropout bin mask with optional ``bin_w`` and return ``(bin_w, qmap_bin_w)``."""
+    tm = pd_mask.track_mask[di]
+    if tm is None or batch.prom_mask_bins is None:
+        return bin_w, None
+    pm = batch.prom_mask_bins.to(device, non_blocking=True).float()  # (B, L)
+    # 0.0 on masked bins for masked assays, 1.0 everywhere else
+    prom_w = 1.0 - pm.unsqueeze(1) * tm.view(1, -1, 1)  # (B, T, L)
+    if bin_w is None:
+        out_bin_w = prom_w
+    elif bin_w.dim() == 2:
+        out_bin_w = bin_w.unsqueeze(1) * prom_w
+    else:
+        out_bin_w = bin_w * prom_w
+    qmap_bin_w = prom_w if pd_mask.mask_qmap else None
+    return out_bin_w, qmap_bin_w
+
+
+@dataclasses.dataclass
 class LossTerms:
     """The total loss and, when the deviation loss is on, its parts (detached)."""
 
@@ -326,6 +413,7 @@ def compute_loss(
     sample_weights=None,
     qmap_fn=None,
     qmap_weight: float = 0.0,
+    qmap_bin_weights=None,
     dev_module=None,
     dev_lambda: float = 0.0,
     unit_mask=None,
@@ -347,7 +435,12 @@ def compute_loss(
                 sample_weights=sample_weights,
             )
         if qmap_fn is not None and qmap_weight > 0:
-            cov_loss = cov_loss + qmap_weight * qmap_fn(yh.coverage, y)
+            if qmap_bin_weights is None:
+                cov_loss = cov_loss + qmap_weight * qmap_fn(yh.coverage, y)
+            else:
+                cov_loss = cov_loss + qmap_weight * qmap_fn(
+                    yh.coverage, y, bin_weights=qmap_bin_weights
+                )
         loss = loss + cov_loss * species_weight
         if dev_module is not None and unit_mask is not None:
             dev = dev_module(yh.coverage, y, unit_mask)

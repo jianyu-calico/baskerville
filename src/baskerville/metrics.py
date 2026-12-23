@@ -290,10 +290,20 @@ class QmapCrossTrackLoss(nn.Module):
         """(Tq, B, L) -> (Tq, B, L) each track's group mean at each position."""
         return torch.einsum("tg,tbl->gbl", self.mean_op, z)[self.gid]
 
-    def per_track(self, zp, zy):
-        """(Tq,) per-track loss of mapped preds zp and targets zy, (Tq, B, L)."""
+    def per_track(self, zp, zy, bin_weights=None):
+        """(Tq,) per-track loss of mapped preds zp and targets zy, (Tq, B, L).
+
+        Optional ``bin_weights`` (B x L or B x T x L) multiplies the position weights
+        while keeping the fixed normalizer ``n = B * sum(position_weights)`` untouched.
+        """
         w = self.position_weights.view(1, 1, -1)
         n = zp.shape[1] * w.sum()
+        if bin_weights is not None:
+            if bin_weights.dim() == 2:
+                bw = bin_weights.unsqueeze(0).float()
+            else:
+                bw = bin_weights[:, self.rep, :].transpose(0, 1).float()
+            w = w * bw
 
         def wsum(x):
             return (w * x).sum((1, 2))
@@ -312,7 +322,7 @@ class QmapCrossTrackLoss(nn.Module):
         aa = wsum(a.pow(2)).clamp_min((0.01 * bb).clamp_min(1e-20))
         return (bb.sqrt() - wsum(a * b) / aa.sqrt()) / n.sqrt()
 
-    def forward(self, y_pred, y_true):
+    def forward(self, y_pred, y_true, bin_weights=None):
         if self.position_weights is None:
             self.register_buffer("position_weights", position_weights(
                 y_true.shape[-1], self.weight_range, self.weight_exp, y_true.device
@@ -322,7 +332,7 @@ class QmapCrossTrackLoss(nn.Module):
             with torch.no_grad():
                 zy = self._mapped(y_true.float())
             zp = self._mapped(y_pred.float())
-            return (self.track_weight * self.per_track(zp, zy)).sum()
+            return (self.track_weight * self.per_track(zp, zy, bin_weights=bin_weights)).sum()
 
 
 class SpecPearsonCorrCoef:

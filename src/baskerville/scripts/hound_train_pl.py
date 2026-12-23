@@ -21,7 +21,7 @@ import sys
 import numpy as np
 import torch
 
-from baskerville import dataset, loss_weights, seqnn
+from baskerville import dataset, loss_weights, promoter_dropout, seqnn
 from baskerville.scripts.hound_train import early_stop_subset, restrict_train_windows
 
 MULTI_GPU_LR_RULES = ("sqrt", "none")
@@ -74,9 +74,18 @@ def build_datasets(args, params, parser):
         class_map = loss_weights.RegionClassMap.from_files(
             lw["bin_classes"], lw["class_weights"], lw.get("default_class")
         )
+    pd_cfg = train_params.get("promoter_dropout")
+    try:
+        pd_di = promoter_dropout.dropout_dataset(pd_cfg, len(args.data_dirs))
+        prom_drop = promoter_dropout.build_promoter_dropout(
+            pd_cfg, seed=train_params.get("seed")
+        )
+    except ValueError as e:
+        parser.error(str(e))
     train_data, eval_data = [], []
     for di, data_dir in enumerate(args.data_dirs):
         ds_class_map = class_map if di == lw_di else None
+        ds_prom_drop = prom_drop if di == pd_di else None
         train_data.append(
             dataset.SeqDataset(
                 data_dir,
@@ -84,6 +93,7 @@ def build_datasets(args, params, parser):
                 mode="train",
                 class_map=ds_class_map,
                 unit_map=unit_map,
+                promoter_dropout=ds_prom_drop,
                 extra_crop_bp=extra_crop_bp,
                 extra_crop_bins=extra_crop_bins,
                 fold=args.fold,

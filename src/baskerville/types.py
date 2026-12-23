@@ -59,6 +59,9 @@ class BatchData:
             (B, target_length), for loss weighting. None if not loaded.
         unit_mask: Bins of the deviation-loss unit classes, bool, shape like
             bin_labels. None if not loaded.
+        prom_mask_bins: Boolean mask of output bins overlapping promoter-dropped
+            input DNA, shape (target_length,) or (B, target_length). None when
+            promoter dropout is inactive.
     """
 
     sequence: torch.Tensor
@@ -72,6 +75,7 @@ class BatchData:
     seq_index: Optional[torch.Tensor] = None
     bin_labels: Optional[torch.Tensor] = None
     unit_mask: Optional[torch.Tensor] = None
+    prom_mask_bins: Optional[torch.Tensor] = None
 
     @property
     def has_coverage(self) -> bool:
@@ -154,6 +158,11 @@ class BatchData:
             unit_mask=(
                 torch.stack([b.unit_mask for b in batch])
                 if batch[0].unit_mask is not None
+                else None
+            ),
+            prom_mask_bins=(
+                torch.stack([b.prom_mask_bins for b in batch])
+                if batch[0].prom_mask_bins is not None
                 else None
             ),
         )

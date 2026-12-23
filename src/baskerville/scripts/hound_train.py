@@ -184,6 +184,11 @@ def main(argv=None):
     # optional output-loss weights over region classes (see loss_weights.py)
     lw = params["train"].get("loss_weights", {}) or {}
     dev = params["train"].get("deviation_loss", {}) or {}
+    pd_cfg = params["train"].get("promoter_dropout") or {}
+    if float(pd_cfg.get("p_gene", 0.0)) > 0:
+        parser.error(
+            "train.promoter_dropout is supported by hound_train_pl; use hound_train_pl"
+        )
     unit_map = None
     meta = lw.get("meta_valid") or {}
     if float(dev.get("lambda", 0.0)) != 0 or float(meta.get("dev_lambda", 0.0)) != 0:

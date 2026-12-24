@@ -311,6 +311,7 @@ class OnlineEnsembleDistill:
         alpha: float = 0.5,
         device: torch.device | str = "cpu",
         mix_dtype: torch.dtype = torch.bfloat16,
+        compile_teachers: bool = False,
         delta_cfg: Optional[dict] = None,
         targets_df: Optional[pd.DataFrame] = None,
     ):
@@ -331,6 +332,8 @@ class OnlineEnsembleDistill:
             m.eval()
             for p in m.parameters():
                 p.requires_grad_(False)
+            if compile_teachers and self.device.type == "cuda":
+                m = torch.compile(m)
             self.teachers.append(m)
 
         # Optional synthetic active-peak ISM-Delta config
@@ -342,8 +345,9 @@ class OnlineEnsembleDistill:
         self.delta_local_radius = int(dcfg.get("local_radius_bins", 32))
         self.delta_gene_weight = float(dcfg.get("lambda_delta_gene", 0.05))
         self.delta_cov_weight = float(dcfg.get("lambda_delta_cov", 0.02))
-        self.delta_gene_floor = float(dcfg.get("gene_norm_floor", 1e-3))
-        self.delta_cov_floor = float(dcfg.get("cov_norm_floor", 1e-3))
+        self.delta_gene_floor = float(dcfg.get("gene_norm_floor", 0.05))
+        self.delta_cov_floor = float(dcfg.get("cov_norm_floor", 0.05))
+        self.delta_max_ratio = float(dcfg.get("max_ratio", 20.0))
         self.delta_peak_power = float(dcfg.get("peak_power", 2.0))
         self.pool_width = int(dcfg.get("pool_width", 32))
         self.crop_bp = int(dcfg.get("crop_bp", 0))
@@ -450,7 +454,9 @@ class OnlineEnsembleDistill:
                     y_ens[b, :, b0:b1].float().clamp(min=0.0)
                 )
                 denom = (dc_ens * dc_ens).mean() + self.delta_cov_floor
-            l_cov_sum = l_cov_sum + ((dc_pred - dc_ens) ** 2).mean() / denom
+            l_cov_sum = l_cov_sum + (((dc_pred - dc_ens) ** 2).mean() / denom).clamp(
+                max=self.delta_max_ratio
+            )
         l_cov = l_cov_sum / float(B)
 
         # 2. Window-wide gene-exon log2FC delta loss (captures both proximal & distal!)
@@ -478,7 +484,9 @@ class OnlineEnsembleDistill:
                     de_ens = ee_mut - ee_ref  # (T_rna, G)
                     # Floor-stabilized per-gene relative MSE gives distal genes equal voice
                     denom_g = (de_ens * de_ens).sum(dim=0) + self.delta_gene_floor
-                err_g = ((de_pred - de_ens) ** 2).sum(dim=0) / denom_g
+                err_g = (((de_pred - de_ens) ** 2).sum(dim=0) / denom_g).clamp(
+                    max=self.delta_max_ratio
+                )
                 g_loss_acc = g_loss_acc + err_g.sum()
                 n_genes += int(de_pred.shape[1])
             if n_genes > 0:
@@ -544,6 +552,7 @@ def setup_eqtl_explorer_losses(
             alpha=float(ed_cfg.get("alpha", 0.5)),
             device=device,
             mix_dtype=mix_dtype,
+            compile_teachers=bool(ed_cfg.get("compile_teachers", params.get("compile", False))),
             delta_cfg=dcfg_eff,
             targets_df=train_data[0].targets_df,
         )

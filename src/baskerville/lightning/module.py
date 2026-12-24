@@ -463,6 +463,24 @@ class SeqNNModule(pl.LightningModule):
         if distill is not None and y is not None:
             y_ens = distill.predict_ensemble(x, di, model_di=self.model_di)
 
+        do_delta = (
+            distill is not None
+            and distill.delta_enabled
+            and di == 0
+            and y_ens is not None
+            and (self._dataset_batches[di] % distill.delta_every == 0)
+        )
+        x_mut = y_ens_mut = peak_bins = None
+        rng_cpu = rng_cuda = None
+        if do_delta:
+            x_mut, peak_bins = distill.sample_active_peak_mutations(x, y_ens)
+            y_ens_mut = distill.predict_ensemble(x_mut, di, model_di=self.model_di)
+            # Common Random Numbers (CRN): share exact dropout & drop_path masks
+            # between yh(x) and yh(x_mut) so finite-difference delta has zero stochastic noise.
+            rng_cpu = torch.get_rng_state()
+            if self.dev_type == "cuda":
+                rng_cuda = torch.cuda.get_rng_state(device)
+
         opt = self.optimizers()
         opt.zero_grad()
         with torch.autocast(device_type=self.dev_type, dtype=self.mix_dtype):
@@ -529,16 +547,10 @@ class SeqNNModule(pl.LightningModule):
                     self._aux_sums[2] += float(l_ge.detach().item())
                     self._aux_sums[6] += 1
 
-            if (
-                distill is not None
-                and distill.delta_enabled
-                and di == 0
-                and y_ens is not None
-                and yh.has_coverage
-                and (self._dataset_batches[di] % distill.delta_every == 0)
-            ):
-                x_mut, peak_bins = distill.sample_active_peak_mutations(x, y_ens)
-                y_ens_mut = distill.predict_ensemble(x_mut, di, model_di=self.model_di)
+            if do_delta and yh.has_coverage:
+                torch.set_rng_state(rng_cpu)
+                if rng_cuda is not None:
+                    torch.cuda.set_rng_state(rng_cuda, device)
                 yh_mut = self.train_model(
                     x_mut,
                     di,

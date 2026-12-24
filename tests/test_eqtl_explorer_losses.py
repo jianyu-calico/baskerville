@@ -127,8 +127,9 @@ def test_ism_delta_mutation_and_loss(tmp_path):
     ed.delta_local_radius = 4
     ed.delta_gene_weight = 0.05
     ed.delta_cov_weight = 0.02
-    ed.delta_gene_floor = 1e-3
-    ed.delta_cov_floor = 1e-3
+    ed.delta_gene_floor = 0.05
+    ed.delta_cov_floor = 0.05
+    ed.delta_max_ratio = 20.0
     ed.delta_peak_power = 2.0
     ed.pool_width = 32
     ed.crop_bp = 0
@@ -249,4 +250,25 @@ def test_real_gene_index_speed_and_end_to_end_teacher_isolation(tmp_path):
     tot.backward()
     grads = [p.grad for p in student.parameters() if p.grad is not None]
     assert len(grads) > 0 and all(torch.isfinite(g).all() for g in grads)
+
+
+def test_crn_zero_delta_with_dropout():
+    """Verify Common Random Numbers (saved/restored RNG) eliminates stochastic
+    dropout noise in finite differences yh(x_mut) - yh(x)."""
+    net = torch.nn.Sequential(
+        torch.nn.Linear(16, 32),
+        torch.nn.Dropout(p=0.5),
+        torch.nn.Linear(32, 8),
+    ).train()
+    x = torch.randn(4, 16)
+    st = torch.get_rng_state()
+    y1 = net(x)
+    # Without CRN, dropout produces huge spurious difference
+    y_no_crn = net(x)
+    assert (y_no_crn - y1).abs().max().item() > 0.1
+    # With CRN, identical input produces exact 0.0 difference
+    torch.set_rng_state(st)
+    y2 = net(x)
+    assert (y2 - y1).abs().max().item() == 0.0
+
 

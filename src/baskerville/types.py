@@ -59,6 +59,8 @@ class BatchData:
             (B, target_length), for loss weighting. None if not loaded.
         unit_mask: Bins of the deviation-loss unit classes, bool, shape like
             bin_labels. None if not loaded.
+        rc: Whether reverse-complement augmentation was applied to this example,
+            bool tensor of shape () or (B,). None when unset.
     """
 
     sequence: torch.Tensor
@@ -72,6 +74,7 @@ class BatchData:
     seq_index: Optional[torch.Tensor] = None
     bin_labels: Optional[torch.Tensor] = None
     unit_mask: Optional[torch.Tensor] = None
+    rc: Optional[torch.Tensor] = None
 
     @property
     def has_coverage(self) -> bool:
@@ -154,6 +157,11 @@ class BatchData:
             unit_mask=(
                 torch.stack([b.unit_mask for b in batch])
                 if batch[0].unit_mask is not None
+                else None
+            ),
+            rc=(
+                torch.stack([b.rc for b in batch])
+                if batch[0].rc is not None
                 else None
             ),
         )

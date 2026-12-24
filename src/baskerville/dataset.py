@@ -373,12 +373,14 @@ class SeqDataset(Dataset):
             unit_mask = torch.from_numpy(self.bin_labels(idx, self.unit_map) > 0)
 
         # stochastic augmentations
+        ex_rc = False
         if self.mode == "train":
             if aug is None:
                 shift = np.random.choice(np.arange(-1, 2))
-                ex_rc = np.random.choice([True, False])
+                ex_rc = bool(np.random.choice([True, False]))
             else:
                 shift, ex_rc = aug
+                ex_rc = bool(ex_rc)
 
             # shift
             seq_indexes = dna.seqi_shift(seq_indexes, shift, self.seq_depth)
@@ -413,6 +415,7 @@ class SeqDataset(Dataset):
             ),
             bin_labels=bin_labels,
             unit_mask=unit_mask,
+            rc=torch.tensor(ex_rc, dtype=torch.bool),
         )
 
 

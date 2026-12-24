@@ -30,6 +30,7 @@ import torch
 import torch.distributed as dist
 
 from baskerville import dataset, loss_weights, metrics
+from baskerville.dual_mwn_steering import DualMWNSteering
 from baskerville.lightning import science
 from baskerville.lightning.data import GlobalBatchSampler, ShardedEvalSampler
 from baskerville.region_steering import RegionSteering
@@ -120,10 +121,11 @@ def truncate_epoch_log(path: str, limit: int) -> None:
 
 
 def truncate_logs(out_dir: str, limit: int) -> None:
-    """Drop what was logged for epochs >= limit (log.txt, metrics.tsv, deviation_loss.tsv)."""
+    """Drop what was logged for epochs >= limit (log.txt, metrics.tsv, deviation_loss.tsv, mwn_log.tsv)."""
     truncate_epoch_log(f"{out_dir}/log.txt", limit)
     truncate_log(f"{out_dir}/metrics.tsv", "epoch", limit)
     truncate_log(f"{out_dir}/deviation_loss.tsv", "epoch", limit)
+    truncate_log(f"{out_dir}/mwn_log.tsv", "epoch", limit)
 
 
 def truncate_log(path: str, column: str, limit: int) -> None:
@@ -167,6 +169,7 @@ class SeqNNModule(pl.LightningModule):
         self.num_datasets = len(train_data)
         self.steer_data = steer_data
         self.steering = None
+        self.dual_mwn = None
 
         p = params
         self.seed = int(p["seed"])
@@ -199,6 +202,7 @@ class SeqNNModule(pl.LightningModule):
         self.save_check_epoch_rate = p.get("save_check_epoch_rate", None)
         self.save_check_after_epoch2 = p.get("save_check_after_epoch2", None)
         self.save_check_epoch_rate2 = p.get("save_check_epoch_rate2", None)
+        self.save_epochs = set(int(e) for e in p.get("save_epochs", []))
         self.checkpoint_every_steps = p.get("checkpoint_every_steps", None)
 
         self.loss_label = p.get("loss", "poisson").lower()
@@ -266,6 +270,23 @@ class SeqNNModule(pl.LightningModule):
                 self.lw,
                 lw_di,
                 self.train_data[lw_di],
+                self.steer_data,
+                p,
+                device,
+                out,
+            )
+        if p.get("dual_mwn_steering"):
+            if self.trainer.world_size != 1:
+                raise ValueError("dual_mwn_steering supports one device")
+            if self.steer_data is None:
+                raise ValueError("dual_mwn_steering needs the steering (valid) dataset")
+            if self.lw.any:
+                raise ValueError("dual_mwn_steering cannot be combined with static loss_weights")
+            dm_cfg = p["dual_mwn_steering"]
+            dm_di = int(dm_cfg.get("dataset", 0))
+            self.dual_mwn = DualMWNSteering(
+                dm_cfg,
+                self.train_data[dm_di],
                 self.steer_data,
                 p,
                 device,
@@ -437,6 +458,13 @@ class SeqNNModule(pl.LightningModule):
     # -- training --------------------------------------------------------------------
 
     def on_train_epoch_start(self) -> None:
+        if (
+            self.dual_mwn is not None
+            and self._pending is None
+            and self.dual_mwn.due(self.current_epoch)
+        ):
+            # Runs strictly at opt.eval() + model.eval() BEFORE switching back to train mode
+            self.dual_mwn.refresh(self, self.current_epoch)
         self.model.train()
         if self.schedule == "free":
             self._raw_optimizer().train()
@@ -459,6 +487,8 @@ class SeqNNModule(pl.LightningModule):
             device=device, dtype=torch.float32
         )
         labels, bin_w, sample_w = science.batch_loss_weights(self.lw, di, bd, device)
+        if self.dual_mwn is not None and self.dual_mwn.active_for(di, self.current_epoch):
+            bin_w = self.dual_mwn.batch_weights(bd, device)
         if self.steering is not None and self.steering.due(di, self._global_step):
             # steer the class table on this batch (current weights), then train with
             # the updated table
@@ -770,6 +800,8 @@ class SeqNNModule(pl.LightningModule):
             )
         if check:
             self._atomic_save_state(f"{self.out_dir}/model_check{ei}.pth")
+        if ei in self.save_epochs:
+            self._atomic_save_state(f"{self.out_dir}/model_ep{ei}.pth")
 
     # -- resume ----------------------------------------------------------------------
     # Resume is explicit, as in baskerville: last.ckpt holds the model, optimizer,
@@ -853,6 +885,9 @@ class SeqNNModule(pl.LightningModule):
                 "steering": None
                 if self.steering is None
                 else self.steering.state_dict(),
+                "dual_mwn": None
+                if self.dual_mwn is None
+                else self.dual_mwn.state_dict(),
             }
             path = f"{self.out_dir}/last.ckpt"
             torch.save(state, f"{path}.tmp")
@@ -906,6 +941,10 @@ class SeqNNModule(pl.LightningModule):
             if s.get("steering") is None:
                 raise ValueError("region_steering run resumed from a checkpoint without it")
             self.steering.load_state_dict(s["steering"])
+        if self.dual_mwn is not None:
+            if s.get("dual_mwn") is None:
+                raise ValueError("dual_mwn_steering run resumed from a checkpoint without it")
+            self.dual_mwn.load_state_dict(s["dual_mwn"])
         local = None
         if s["world_size"] == world:
             if "ranks" in s:

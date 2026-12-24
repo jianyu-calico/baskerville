@@ -29,7 +29,7 @@ import pytorch_lightning as pl
 import torch
 import torch.distributed as dist
 
-from baskerville import dataset, metrics
+from baskerville import dataset, eqtl_explorer_losses, metrics
 from baskerville.lightning import science
 from baskerville.lightning.data import GlobalBatchSampler, ShardedEvalSampler
 from baskerville.types import BatchData
@@ -123,6 +123,7 @@ def truncate_logs(out_dir: str, limit: int) -> None:
     truncate_epoch_log(f"{out_dir}/log.txt", limit)
     truncate_log(f"{out_dir}/metrics.tsv", "epoch", limit)
     truncate_log(f"{out_dir}/deviation_loss.tsv", "epoch", limit)
+    truncate_log(f"{out_dir}/aux_loss.tsv", "epoch", limit)
 
 
 def truncate_log(path: str, column: str, limit: int) -> None:
@@ -151,11 +152,13 @@ class SeqNNModule(pl.LightningModule):
         eval_data: list,
         out_dir: str,
         allow_world_size_change: bool = False,
+        model_params: dict | None = None,
     ):
         super().__init__()
         science.check_supported(params)
         self.automatic_optimization = False
         self.p = params
+        self.model_params = model_params
         self.seqnn_model = seqnn_model
         self.model = seqnn_model.model
         self.train_data = train_data
@@ -212,6 +215,9 @@ class SeqNNModule(pl.LightningModule):
         self.__dict__["train_model"] = train_model
         self.__dict__["dev_module"] = None
         self.__dict__["qmap_fns"] = None  # built in setup() on the device
+        self.__dict__["eqtl_gene_index"] = None
+        self.__dict__["gene_exon_loss"] = None
+        self.__dict__["distill"] = None
         self.qmap_weight = [0] * self.num_datasets
 
         # training state saved in the resume checkpoint
@@ -226,6 +232,7 @@ class SeqNNModule(pl.LightningModule):
         self._epoch_done = True
         self._dataset_batches = [0] * self.num_datasets
         self._dev_sums = [0.0, 0.0, 0]
+        self._aux_sums = [0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0]  # obs, ens, ge, dg, dc, n_cov, n_ge, n_delta
         self._pending = None  # mid-epoch resume: (epoch, position, batches, dev sums)
 
     # -- setup ---------------------------------------------------------------------
@@ -253,6 +260,14 @@ class SeqNNModule(pl.LightningModule):
         if qmap_fns is not None and p.get("compile", False):
             qmap_fns = [torch.compile(fn, dynamic=False) for fn in qmap_fns]
         self.__dict__["qmap_fns"] = qmap_fns
+        gene_index, gene_exon_loss, distill = (
+            eqtl_explorer_losses.setup_eqtl_explorer_losses(
+                p, self.model_params, self.train_data, device, self.mix_dtype, out
+            )
+        )
+        self.__dict__["eqtl_gene_index"] = gene_index
+        self.__dict__["gene_exon_loss"] = gene_exon_loss
+        self.__dict__["distill"] = distill
         self._init_metrics(device)
         world = self.trainer.world_size
         for di, ed in enumerate(self.eval_data):
@@ -426,6 +441,7 @@ class SeqNNModule(pl.LightningModule):
             self._epoch_step = 0
             self._dataset_batches = [0] * self.num_datasets
             self._dev_sums = [0.0, 0.0, 0]
+        self._aux_sums = [0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0]
         self._pending = None
 
     def training_step(self, batch, batch_idx):
@@ -440,6 +456,12 @@ class SeqNNModule(pl.LightningModule):
         unit_mask = None
         if self.dev_module is not None and bd.unit_mask is not None:
             unit_mask = bd.unit_mask.to(device, non_blocking=True)
+
+        distill = self.distill
+        gene_exon_loss = self.gene_exon_loss
+        y_ens = None
+        if distill is not None and y is not None:
+            y_ens = distill.predict_ensemble(x, di, model_di=self.model_di)
 
         opt = self.optimizers()
         opt.zero_grad()
@@ -471,7 +493,73 @@ class SeqNNModule(pl.LightningModule):
                 unit_mask=unit_mask,
                 device=device,
             )
-        loss = terms.loss
+            loss = terms.loss
+            if y_ens is not None and distill.alpha > 0.0:
+                terms_ens = science.compute_loss(
+                    yh,
+                    y_ens,
+                    yg,
+                    gene_presence,
+                    sw,
+                    loss_fn=self.loss_fn,
+                    target_weights_cov=self.target_w[di],
+                    loss_gene_fn=self.loss_gene_fn,
+                    target_weights_gene=self.gene_target_w[di],
+                    gene_weight=self.gene_weight,
+                    bin_weights=bin_w,
+                    sample_weights=sample_w,
+                    qmap_fn=None if self.qmap_fns is None else self.qmap_fns[di],
+                    qmap_weight=self.qmap_weight[di],
+                    device=device,
+                )
+                loss = (1.0 - distill.alpha) * terms.loss + distill.alpha * terms_ens.loss
+                self._aux_sums[0] += float(terms.loss.detach().item())
+                self._aux_sums[1] += float(terms_ens.loss.detach().item())
+                self._aux_sums[5] += 1
+
+            if gene_exon_loss is not None and di == 0 and yh.has_coverage and y is not None:
+                l_ge_obs, n_g = gene_exon_loss(yh.coverage, y, bd.seq_index, bd.rc)
+                if n_g > 0:
+                    if y_ens is not None and distill.alpha > 0.0:
+                        l_ge_ens, _ = gene_exon_loss(yh.coverage, y_ens, bd.seq_index, bd.rc)
+                        l_ge = (1.0 - distill.alpha) * l_ge_obs + distill.alpha * l_ge_ens
+                    else:
+                        l_ge = l_ge_obs
+                    loss = loss + gene_exon_loss.lam * l_ge * sw
+                    self._aux_sums[2] += float(l_ge.detach().item())
+                    self._aux_sums[6] += 1
+
+            if (
+                distill is not None
+                and distill.delta_enabled
+                and di == 0
+                and y_ens is not None
+                and yh.has_coverage
+                and (self._dataset_batches[di] % distill.delta_every == 0)
+            ):
+                x_mut, peak_bins = distill.sample_active_peak_mutations(x, y_ens)
+                y_ens_mut = distill.predict_ensemble(x_mut, di, model_di=self.model_di)
+                yh_mut = self.train_model(
+                    x_mut,
+                    di,
+                    di=self.model_di,
+                    gene_out_mask=gene_out_mask,
+                    gene_presence=gene_presence,
+                )
+                l_delta, raw_dg, raw_dc = distill.compute_delta_loss(
+                    yh.coverage,
+                    yh_mut.coverage,
+                    y_ens,
+                    y_ens_mut,
+                    peak_bins,
+                    self.eqtl_gene_index,
+                    bd.seq_index,
+                    bd.rc,
+                )
+                loss = loss + l_delta * sw
+                self._aux_sums[3] += float(raw_dg.item())
+                self._aux_sums[4] += float(raw_dc.item())
+                self._aux_sums[7] += 1
         if terms.dev_loss is not None:
             self._dev_sums[0] = self._dev_sums[0] + terms.cov_loss
             self._dev_sums[1] = self._dev_sums[1] + terms.dev_loss
@@ -650,12 +738,28 @@ class SeqNNModule(pl.LightningModule):
                 share = self.dev_lambda * dev / (cov + self.dev_lambda * dev)
                 dev_row = f"{ei}\t{cov / n:.6g}\t{dev / n:.6g}\t{self.dev_lambda}\t{share:.4f}\n"
 
+        aux_row = None
+        if self.gene_exon_loss is not None or self.distill is not None:
+            asums = torch.tensor(self._aux_sums, dtype=torch.float64, device=self.device)
+            _all_reduce_sum(asums)
+            vals = asums.tolist()
+            n_cov, n_ge, n_dl = int(vals[5]), int(vals[6]), int(vals[7])
+            obs_m = vals[0] / n_cov if n_cov else float("nan")
+            ens_m = vals[1] / n_cov if n_cov else float("nan")
+            ge_m = vals[2] / n_ge if n_ge else float("nan")
+            dg_m = vals[3] / n_dl if n_dl else float("nan")
+            dc_m = vals[4] / n_dl if n_dl else float("nan")
+            aux_row = (
+                f"{ei}\t{obs_m:.6g}\t{ens_m:.6g}\t{ge_m:.6g}\t"
+                f"{dg_m:.6g}\t{dc_m:.6g}\t{n_cov}\t{n_ge}\t{n_dl}\n"
+            )
+
         improved = stat > self.valid_best or not os.path.exists(
             f"{self.out_dir}/model_best.pth"
         )
         improved = self.trainer.strategy.broadcast(improved, src=0)
         if rank0:
-            self._write_epoch(ei, lines, table_rows, dev_row, improved)
+            self._write_epoch(ei, lines, table_rows, dev_row, improved, aux_row=aux_row)
         if improved:
             self.unimproved = 0
             self.valid_best = stat
@@ -683,7 +787,7 @@ class SeqNNModule(pl.LightningModule):
         ):
             self.trainer.should_stop = True
 
-    def _write_epoch(self, ei, lines, table_rows, dev_row, improved) -> None:
+    def _write_epoch(self, ei, lines, table_rows, dev_row, improved, aux_row=None) -> None:
         epoch_time = time.time() - self._t0
         format_time = str(datetime.timedelta(seconds=epoch_time)).split(".")[0]
         header = f"Epoch {ei} - {format_time}"
@@ -707,6 +811,16 @@ class SeqNNModule(pl.LightningModule):
                 if new:
                     f.write("epoch\tcoverage_loss\tdeviation_loss\tlambda\tdev_share\n")
                 f.write(dev_row)
+        if aux_row is not None:
+            log_file = f"{self.out_dir}/aux_loss.tsv"
+            new = not os.path.exists(log_file)
+            with open(log_file, "a") as f:
+                if new:
+                    f.write(
+                        "epoch\tobs_loss\tens_loss\tgene_exon_loss\t"
+                        "delta_gene_loss\tdelta_cov_loss\tn_cov\tn_ge\tn_delta\n"
+                    )
+                f.write(aux_row)
 
     def _atomic_save_state(self, path: str) -> None:
         tmp = f"{path}.tmp"

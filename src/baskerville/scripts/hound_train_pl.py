@@ -211,6 +211,7 @@ def main(argv=None):
         eval_data,
         args.out_dir,
         allow_world_size_change=args.allow_world_size_change,
+        model_params=params["model"],
     )
     if args.devices > 1:
         # buffers (BatchNorm running stats) stay per rank and are averaged before each

@@ -183,8 +183,10 @@ def apply_corpus_stabilization(
     )
 
 
-class _SingleHalfAnnotMWN(nn.Module):
-    """Exact Stage 3A Annotation-Input MWN architecture on a subset of groups."""
+class SingleAnnotMWN(nn.Module):
+    """Exact Annotation-Input MWN architecture on `n_groups` target groups
+    (e.g., 1,929 params for `n_feat=18, n_groups=17, emb_dim=8, hidden=64`).
+    Takes ONLY static 128 bp genomic annotations + assay-group embedding (zero Y/loss/h_trunk)."""
 
     def __init__(self, n_feat: int, n_groups: int, emb_dim: int = 8, hidden: int = 64):
         super().__init__()
@@ -198,8 +200,11 @@ class _SingleHalfAnnotMWN(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         hx = self.fc_x(x).unsqueeze(1)  # (N, 1, H)
-        he = self.fc_e(self.assay_emb.weight).unsqueeze(0)  # (1, G_half, H)
-        return self.out(self.act(hx + he)).squeeze(-1)  # (N, G_half)
+        he = self.fc_e(self.assay_emb.weight).unsqueeze(0)  # (1, G, H)
+        return self.out(self.act(hx + he)).squeeze(-1)  # (N, G)
+
+
+_SingleHalfAnnotMWN = SingleAnnotMWN
 
 
 class AssaySplitAnnotMWN(nn.Module):
@@ -323,6 +328,50 @@ def fit_assay_split_mwn(
         "rms_s_eqtl_chip": rms_ch,
         "loss_mwn_nonchip": loss_nc_val,
         "loss_mwn_chip": loss_ch_val,
+    }
+
+
+def fit_single_mwn(
+    mwn: SingleAnnotMWN,
+    x_feat: torch.Tensor,
+    non_lowmap: torch.Tensor,
+    s_target_17: torch.Tensor,
+    group_to_assay: torch.Tensor,
+    group_counts: torch.Tensor,
+    lambda_reg: float = 0.20,
+    steps: int = 200,
+    lr: float = 3e-3,
+    lowmap_val: float = 0.10,
+) -> dict[str, float]:
+    """Fit a single `SingleAnnotMWN` across ALL target groups steered by a single target
+    score `s_target_17` (e.g., pure eQTL all-distance steering across all 17 groups), with
+    track-count-weighted global RMS normalization and exact per-assay mean(w) = 1.0."""
+    g_share = group_counts.float() / group_counts.float().sum().clamp_min(1.0)
+    w_cell = non_lowmap.float().unsqueeze(1) * g_share.unsqueeze(0)
+    den = w_cell.sum().clamp_min(1e-12)
+    rms_s = float(torch.sqrt((w_cell * s_target_17.pow(2)).sum() / den).item())
+    s_norm = s_target_17 / max(rms_s, 1e-12)
+
+    opt = torch.optim.Adam(mwn.parameters(), lr=lr)
+    mwn.train()
+    loss_val = 0.0
+    for _ in range(steps):
+        z = mwn(x_feat)
+        w_pred, _ = stabilize_weights(
+            z, non_lowmap, group_to_assay, group_counts, lowmap_val=lowmap_val
+        )
+        align = (w_cell * w_pred * s_norm).sum() / den
+        reg = (w_cell * torch.log(w_pred.clamp_min(1e-6)).pow(2)).sum() / den
+        loss = -align + lambda_reg * reg
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        loss_val = float(loss.detach().item())
+
+    mwn.eval()
+    return {
+        "rms_s_eqtl_all17": rms_s,
+        "loss_mwn_all17": loss_val,
     }
 
 
@@ -605,12 +654,15 @@ def compute_eqtl_batched_grads(
 @dataclasses.dataclass
 class DualMWNConfig:
     cache_dir: str
-    qmap_windows_tsv: str
-    bin8_bed: str
     eqtl_pairs_tsv: str
     genes_bed: str
+    qmap_windows_tsv: str | None = None
+    bin8_bed: str | None = None
+    mode: str = "dual_split"  # "dual_split" (Stage 3B) | "eqtl_all17" (Round 11 pure eQTL all 17g)
     dataset: int = 0
     start_epoch: int = 4
+    refresh_every: int = 1
+    end_epoch: int | None = None
     lambda_reg: float = 0.20
     lowmap_weight: float = 0.10
     n_u_windows: int = 64
@@ -642,6 +694,22 @@ class DualMWNConfig:
             raise ValueError(f"dual_mwn_steering: unknown keys {unknown}")
         cfg = cls(**d)
         cfg.rna_groups = tuple(cfg.rna_groups)
+        if cfg.mode not in ("dual_split", "eqtl_all17"):
+            raise ValueError(
+                f"dual_mwn_steering: unknown mode {cfg.mode!r} (expected 'dual_split' or 'eqtl_all17')"
+            )
+        if cfg.refresh_every < 1:
+            raise ValueError("dual_mwn_steering: refresh_every must be >= 1")
+        if cfg.end_epoch is not None and cfg.end_epoch < cfg.start_epoch:
+            raise ValueError("dual_mwn_steering: end_epoch must be >= start_epoch")
+        if cfg.mode == "dual_split":
+            if not cfg.qmap_windows_tsv or not cfg.bin8_bed:
+                raise ValueError("dual_mwn_steering (dual_split): qmap_windows_tsv and bin8_bed are required")
+        else:
+            if cfg.qmap_windows_tsv:
+                raise ValueError(
+                    "LEAKAGE: dual_mwn_steering (eqtl_all17) must not set qmap_windows_tsv (zero fold1 usage!)"
+                )
         if not (0.0 <= cfg.eqtl_ema_beta < 1.0):
             raise ValueError("dual_mwn_steering: eqtl_ema_beta must be in [0, 1)")
         if cfg.lambda_reg < 0.0:
@@ -650,13 +718,22 @@ class DualMWNConfig:
 
 
 class DualMWNSteering:
-    """Online Assay-Split Dual-Steered Annotation-Input Meta-Weight-Net controller."""
+    """Online Annotation-Input Meta-Weight-Net controller.
+
+    Supports two modes:
+      - `dual_split` (Stage 3B): Assay-split dual steering (`fold1` val_genevar_qmap -> non-ChIP;
+        `folds 2..9` eQTL -> ChIP).
+      - `eqtl_all17` (Round 11 Proposal 1): Pure `folds 2..9` all-distance `PIP >= 0.9` eQTL
+        steering across ALL 17 target groups via a single `SingleAnnotMWN` (1,929 params), with
+        ZERO `fold0` and ZERO `fold1` usage, configurable refresh cadence (`refresh_every`), and
+        exact mid-training freeze after `end_epoch`.
+    """
 
     def __init__(
         self,
         config: dict,
         train_ds: dataset.SeqDataset,
-        steer_ds: dataset.SeqDataset,
+        steer_ds: dataset.SeqDataset | None,
         loss_params: dict,
         device: torch.device,
         out_dir: str | None = None,
@@ -670,13 +747,22 @@ class DualMWNSteering:
         if loss_params.get("loss", "").lower() != "poisson_tree":
             raise ValueError("dual_mwn_steering requires poisson_tree loss")
 
-        # 1. Strict leakage hygiene on train_ds (folds 2..9 ONLY) and steer_ds (fold1 ONLY)
-        RS.check_valid_fold(steer_ds)
+        # 1. Strict leakage hygiene on train_ds (folds 2..9 ONLY) and steer_ds
+        if self.cfg.mode == "dual_split":
+            if steer_ds is None:
+                raise ValueError("dual_mwn_steering (dual_split) requires steer_ds (fold1)")
+            RS.check_valid_fold(steer_ds)
+            self.steer_ds = steer_ds
+        else:
+            if steer_ds is not None:
+                raise ValueError(
+                    "LEAKAGE: dual_mwn_steering (eqtl_all17) must receive steer_ds=None (zero fold1 usage!)"
+                )
+            self.steer_ds = None
         for zf in train_ds.zarr_files:
             bn = os.path.basename(zf.rstrip("/"))
             if bn in ("fold0.zarr", "fold1.zarr"):
                 raise ValueError(f"LEAKAGE: {bn} found in train_ds!")
-        self.steer_ds = steer_ds
         # Eval-mode view of train_ds (no stochastic augmentation) for u_cov, v_eqtl, FD Jv
         self.train_eval_ds = dataset.SeqDataset(
             train_ds.data_dir,
@@ -750,56 +836,69 @@ class DualMWNSteering:
         self.n_feat = int(self.features_z_fp16.shape[-1])
         self.n_cache_win = int(self.features_z_fp16.shape[0])
 
-        # 4. Initialize Assay-Split Annotation-Input MWN + corpus normalization buffers
-        self.mwn = AssaySplitAnnotMWN(
-            n_feat=self.n_feat,
-            nonchip_group_idx=self.nonchip_group_idx,
-            chip_group_idx=self.chip_group_idx,
-            n_groups_total=len(self.group_names),
-            emb_dim=self.cfg.mwn_emb_dim,
-            hidden=self.cfg.mwn_hidden,
-        ).to(device)
+        # 4. Initialize Annotation-Input MWN + corpus normalization buffers
+        if self.cfg.mode == "dual_split":
+            self.mwn = AssaySplitAnnotMWN(
+                n_feat=self.n_feat,
+                nonchip_group_idx=self.nonchip_group_idx,
+                chip_group_idx=self.chip_group_idx,
+                n_groups_total=len(self.group_names),
+                emb_dim=self.cfg.mwn_emb_dim,
+                hidden=self.cfg.mwn_hidden,
+            ).to(device)
+        else:
+            self.mwn = SingleAnnotMWN(
+                n_feat=self.n_feat,
+                n_groups=len(self.group_names),
+                emb_dim=self.cfg.mwn_emb_dim,
+                hidden=self.cfg.mwn_hidden,
+            ).to(device)
         self.mwn.eval()
         self.corpus_mean_z = torch.zeros(len(ASSAY_NAMES), device=device, dtype=torch.float32)
         self.corpus_mean_w = torch.ones(len(ASSAY_NAMES), device=device, dtype=torch.float32)
 
-        # 5. Setup fold1 val_genevar_qmap windows & loss module
-        qdf = pd.read_csv(self.cfg.qmap_windows_tsv, sep="\t")
-        if (qdf["split"] == "fold0").any():
-            raise ValueError("LEAKAGE: fold0 in qmap_windows_tsv!")
-        qdf_v = qdf[qdf["partition"] == "V"].reset_index(drop=True)
-        if not (qdf_v["split"] == "fold1").all():
-            raise ValueError("qmap partition V must be strictly fold1!")
-        rng_q = np.random.default_rng(self.cfg.seed + 11)
-        n_q = min(self.cfg.n_qmap_windows, len(qdf_v))
-        sel_q = np.sort(rng_q.choice(len(qdf_v), size=n_q, replace=False))
-        self.qmap_df = qdf_v.iloc[sel_q].reset_index(drop=True)
-        # Verify exact coordinate parity against steer_ds (fold1)
-        steer_bed = steer_ds.seqs_bed.iloc[steer_ds.seq_indexes].reset_index(drop=True)
-        v_idx = self.qmap_df["valid_ds_idx"].to_numpy(np.int64)
-        assert (steer_bed.iloc[v_idx]["chrom"].to_numpy() == self.qmap_df["chrom"].to_numpy()).all()
-        assert (steer_bed.iloc[v_idx]["start"].to_numpy() == self.qmap_df["start"].to_numpy()).all()
-        self.qmap_gv_masks = build_genevar_32bp_masks(
-            self.qmap_df, self.cfg.bin8_bed, self.target_length, self.pool_width
-        )
+        # 5. Setup fold1 val_genevar_qmap windows & loss module (ONLY in dual_split mode!)
+        if self.cfg.mode == "dual_split":
+            qdf = pd.read_csv(self.cfg.qmap_windows_tsv, sep="\t")
+            if (qdf["split"] == "fold0").any():
+                raise ValueError("LEAKAGE: fold0 in qmap_windows_tsv!")
+            qdf_v = qdf[qdf["partition"] == "V"].reset_index(drop=True)
+            if not (qdf_v["split"] == "fold1").all():
+                raise ValueError("qmap partition V must be strictly fold1!")
+            rng_q = np.random.default_rng(self.cfg.seed + 11)
+            n_q = min(self.cfg.n_qmap_windows, len(qdf_v))
+            sel_q = np.sort(rng_q.choice(len(qdf_v), size=n_q, replace=False))
+            self.qmap_df = qdf_v.iloc[sel_q].reset_index(drop=True)
+            # Verify exact coordinate parity against steer_ds (fold1)
+            steer_bed = steer_ds.seqs_bed.iloc[steer_ds.seq_indexes].reset_index(drop=True)
+            v_idx = self.qmap_df["valid_ds_idx"].to_numpy(np.int64)
+            assert (steer_bed.iloc[v_idx]["chrom"].to_numpy() == self.qmap_df["chrom"].to_numpy()).all()
+            assert (steer_bed.iloc[v_idx]["start"].to_numpy() == self.qmap_df["start"].to_numpy()).all()
+            self.qmap_gv_masks = build_genevar_32bp_masks(
+                self.qmap_df, self.cfg.bin8_bed, self.target_length, self.pool_width
+            )
 
-        self.qmap_loss = metrics.QmapCrossTrackLoss(
-            self.targets_df,
-            train_ds.target_hist,
-            weight_range=loss_params.get("weight_range", 10),
-            weight_exp=loss_params.get("weight_exp", 8),
-            form="proj",
-        ).to(device)
-        self.qmap_loss = RS.restrict_qmap(self.qmap_loss, self.cfg.rna_groups)
-        self.qmap_loss.register_buffer(
-            "position_weights",
-            metrics.position_weights(
-                self.target_length,
-                self.qmap_loss.weight_range,
-                self.qmap_loss.weight_exp,
-                device,
-            ),
-        )
+            self.qmap_loss = metrics.QmapCrossTrackLoss(
+                self.targets_df,
+                train_ds.target_hist,
+                weight_range=loss_params.get("weight_range", 10),
+                weight_exp=loss_params.get("weight_exp", 8),
+                form="proj",
+            ).to(device)
+            self.qmap_loss = RS.restrict_qmap(self.qmap_loss, self.cfg.rna_groups)
+            self.qmap_loss.register_buffer(
+                "position_weights",
+                metrics.position_weights(
+                    self.target_length,
+                    self.qmap_loss.weight_range,
+                    self.qmap_loss.weight_exp,
+                    device,
+                ),
+            )
+        else:
+            self.qmap_df = None
+            self.qmap_gv_masks = None
+            self.qmap_loss = None
         self.tree_loss_val = PB.restricted_tree_loss(loss_params).to(device)
         self.tree_loss_fd = RS.trainer_parse_loss(loss_params)
         self.tree_loss_fd.reduction = "none"
@@ -854,11 +953,15 @@ class DualMWNSteering:
         self.v_eqtl_prev: torch.Tensor | None = None
         self.w_probe_prev: np.ndarray | None = None
 
+        n_mwn_params = sum(p.numel() for p in self.mwn.parameters())
+        q_info = f"qmap_V={len(self.qmap_df)} (fold1)" if self.qmap_df is not None else "qmap=OFF (0% fold1)"
         print(
-            f"[DualMWNSteering] Ready: cache={self.n_cache_win} wins (F={self.n_feat}), "
-            f"nonchip={len(self.nonchip_group_idx)}g, chip={len(self.chip_group_idx)}g, "
-            f"qmap_V={len(self.qmap_df)} (fold1), eqtl_pool={len(self.eqtl_df)} (folds 2..9), "
-            f"start_epoch={self.cfg.start_epoch}, lambda_reg={self.cfg.lambda_reg}",
+            f"[DualMWNSteering mode={self.cfg.mode}] Ready: cache={self.n_cache_win} wins (F={self.n_feat}), "
+            f"mwn_params={n_mwn_params}, groups={len(self.group_names)} "
+            f"(nonchip={len(self.nonchip_group_idx)}g, chip={len(self.chip_group_idx)}g), "
+            f"{q_info}, eqtl_pool={len(self.eqtl_df)} (folds 2..9), "
+            f"schedule=ep {self.cfg.start_epoch}..{self.cfg.end_epoch} every {self.cfg.refresh_every}, "
+            f"n_fd={self.cfg.n_fd_windows}, lambda_reg={self.cfg.lambda_reg}",
             flush=True,
         )
 
@@ -868,12 +971,23 @@ class DualMWNSteering:
         return di == self.di and epoch >= self.cfg.start_epoch
 
     def due(self, epoch: int) -> bool:
-        return epoch >= self.cfg.start_epoch and epoch > self.last_refresh_epoch
+        if epoch < self.cfg.start_epoch:
+            return False
+        if self.cfg.end_epoch is not None and epoch > self.cfg.end_epoch:
+            return False
+        if (epoch - self.cfg.start_epoch) % self.cfg.refresh_every != 0:
+            return False
+        return epoch > self.last_refresh_epoch
 
     @torch.no_grad()
     def batch_weights(self, bd: BatchData, device: torch.device) -> torch.Tensor:
         """Compute exact `(B, T, L)` float32 bin weights for an inner-loop training batch.
         Applies exact RC flip matching `SeqDataset.__getitem__` before `4x` 128bp->32bp expansion."""
+        if self.last_refresh_epoch < self.cfg.start_epoch:
+            raise RuntimeError(
+                f"DualMWNSteering.batch_weights called before first refresh "
+                f"(last_refresh_epoch={self.last_refresh_epoch} < start_epoch={self.cfg.start_epoch})!"
+            )
         if bd.seq_index is None:
             raise RuntimeError("DualMWNSteering requires BatchData.seq_index!")
         seq_idx_np = bd.seq_index.detach().cpu().numpy().astype(np.int64)
@@ -998,58 +1112,64 @@ class DualMWNSteering:
                 u_cov = (u_acc / float(max(n_u, 1))).float()
                 sec_u = time.time() - t0
 
-                # --- (B) Compute v_qmap_clean on V=256 fold1 windows ---
-                t0 = time.time()
-                q_real_acc = torch.zeros(len(theta0), device=device, dtype=torch.float64)
-                q_self_acc = torch.zeros(len(theta0), device=device, dtype=torch.float64)
-                n_q_tot = len(self.qmap_df)
-                for bi in range(0, n_q_tot, self.cfg.qmap_batch_size):
-                    sub = self.qmap_df.iloc[bi:bi + self.cfg.qmap_batch_size]
-                    xs, ys, ms = [], [], []
-                    for row_i, r in sub.iterrows():
-                        item = self.steer_ds[int(r["valid_ds_idx"])]
-                        xs.append(item.sequence)
-                        ys.append(item.coverage_targets)
-                        ms.append(self.qmap_gv_masks[row_i])
-                    x = torch.stack(xs, dim=0).to(device=device, dtype=torch.float32)
-                    y = torch.stack(ys, dim=0).to(device=device, dtype=torch.float32)
-                    m = torch.as_tensor(np.stack(ms, axis=0), device=device, dtype=torch.float32)
-                    with torch.autocast(device_type=device.type, enabled=False):
-                        cov = mf(x).float()
-                        with torch.no_grad():
-                            zy = self.qmap_loss._mapped(y)
-                        cov_d = cov.detach().requires_grad_(True)
-                        zp_d = self.qmap_loss._mapped(cov_d)
-                        l_real = qmap_masked_proj_loss(self.qmap_loss, zp_d, zy, m, self_mode=False)
-                        l_self = qmap_masked_proj_loss(self.qmap_loss, zp_d, zy, m, self_mode=True)
-                        g_real_out = torch.autograd.grad(l_real, cov_d, retain_graph=True)[0].detach()
-                        g_self_out = torch.autograd.grad(l_self, cov_d, retain_graph=False)[0].detach()
-                        del cov_d, zp_d, l_real, l_self
+                # --- (B) Compute v_qmap_clean on V=256 fold1 windows (dual_split ONLY) ---
+                if self.cfg.mode == "dual_split":
+                    t0 = time.time()
+                    q_real_acc = torch.zeros(len(theta0), device=device, dtype=torch.float64)
+                    q_self_acc = torch.zeros(len(theta0), device=device, dtype=torch.float64)
+                    n_q_tot = len(self.qmap_df)
+                    for bi in range(0, n_q_tot, self.cfg.qmap_batch_size):
+                        sub = self.qmap_df.iloc[bi:bi + self.cfg.qmap_batch_size]
+                        xs, ys, ms = [], [], []
+                        for row_i, r in sub.iterrows():
+                            item = self.steer_ds[int(r["valid_ds_idx"])]
+                            xs.append(item.sequence)
+                            ys.append(item.coverage_targets)
+                            ms.append(self.qmap_gv_masks[row_i])
+                        x = torch.stack(xs, dim=0).to(device=device, dtype=torch.float32)
+                        y = torch.stack(ys, dim=0).to(device=device, dtype=torch.float32)
+                        m = torch.as_tensor(np.stack(ms, axis=0), device=device, dtype=torch.float32)
+                        with torch.autocast(device_type=device.type, enabled=False):
+                            cov = mf(x).float()
+                            with torch.no_grad():
+                                zy = self.qmap_loss._mapped(y)
+                            cov_d = cov.detach().requires_grad_(True)
+                            zp_d = self.qmap_loss._mapped(cov_d)
+                            l_real = qmap_masked_proj_loss(self.qmap_loss, zp_d, zy, m, self_mode=False)
+                            l_self = qmap_masked_proj_loss(self.qmap_loss, zp_d, zy, m, self_mode=True)
+                            g_real_out = torch.autograd.grad(l_real, cov_d, retain_graph=True)[0].detach()
+                            g_self_out = torch.autograd.grad(l_self, cov_d, retain_graph=False)[0].detach()
+                            del cov_d, zp_d, l_real, l_self
 
-                        gs_r = torch.autograd.grad(
-                            cov, trunk_params, grad_outputs=g_real_out, retain_graph=True, allow_unused=True
-                        )
-                        gv_r = torch.cat(
-                            [(torch.zeros_like(p) if g is None else g).double().reshape(-1) for g, p in zip(gs_r, trunk_params)]
-                        )
-                        gs_s = torch.autograd.grad(
-                            cov, trunk_params, grad_outputs=g_self_out, retain_graph=False, allow_unused=True
-                        )
-                        gv_s = torch.cat(
-                            [(torch.zeros_like(p) if g is None else g).double().reshape(-1) for g, p in zip(gs_s, trunk_params)]
-                        )
-                    q_real_acc.add_(gv_r, alpha=float(len(sub)))
-                    q_self_acc.add_(gv_s, alpha=float(len(sub)))
-                    del x, y, m, cov, zy, g_real_out, g_self_out, gs_r, gv_r, gs_s, gv_s
-                v_qmap_raw = (q_real_acc / float(max(n_q_tot, 1))).float()
-                v_qmap_self = (q_self_acc / float(max(n_q_tot, 1))).float()
-                v_qmap_clean, qmap_orth_cos = project_orth_f64(
-                    v_qmap_raw, [u_cov, v_qmap_self], max_cos_tol=1e-6
-                )
-                cos_vqmap_prev = (
-                    float("nan") if self.v_qmap_prev is None else cos_f64(v_qmap_clean, self.v_qmap_prev.to(device))
-                )
-                sec_qmap = time.time() - t0
+                            gs_r = torch.autograd.grad(
+                                cov, trunk_params, grad_outputs=g_real_out, retain_graph=True, allow_unused=True
+                            )
+                            gv_r = torch.cat(
+                                [(torch.zeros_like(p) if g is None else g).double().reshape(-1) for g, p in zip(gs_r, trunk_params)]
+                            )
+                            gs_s = torch.autograd.grad(
+                                cov, trunk_params, grad_outputs=g_self_out, retain_graph=False, allow_unused=True
+                            )
+                            gv_s = torch.cat(
+                                [(torch.zeros_like(p) if g is None else g).double().reshape(-1) for g, p in zip(gs_s, trunk_params)]
+                            )
+                        q_real_acc.add_(gv_r, alpha=float(len(sub)))
+                        q_self_acc.add_(gv_s, alpha=float(len(sub)))
+                        del x, y, m, cov, zy, g_real_out, g_self_out, gs_r, gv_r, gs_s, gv_s
+                    v_qmap_raw = (q_real_acc / float(max(n_q_tot, 1))).float()
+                    v_qmap_self = (q_self_acc / float(max(n_q_tot, 1))).float()
+                    v_qmap_clean, qmap_orth_cos = project_orth_f64(
+                        v_qmap_raw, [u_cov, v_qmap_self], max_cos_tol=1e-6
+                    )
+                    cos_vqmap_prev = (
+                        float("nan") if self.v_qmap_prev is None else cos_f64(v_qmap_clean, self.v_qmap_prev.to(device))
+                    )
+                    sec_qmap = time.time() - t0
+                else:
+                    v_qmap_clean = None
+                    qmap_orth_cos = []
+                    cos_vqmap_prev = float("nan")
+                    sec_qmap = 0.0
 
                 # --- (C) Compute v_eqtl_clean on V=1,024 folds 2..9 PIP>=0.9 pairs + EMA ---
                 t0 = time.time()
@@ -1133,7 +1253,7 @@ class DualMWNSteering:
                 )
                 sec_eqtl = time.time() - t0
 
-                # --- (D) Central FD Jv in strict IEEE fp32 on 64 folds 2..9 windows ---
+                # --- (D) Central FD Jv in strict IEEE fp32 on n_fd_windows folds 2..9 windows ---
                 t0 = time.time()
                 if device.type == "cuda":
                     if self.cfg.enforce_ieee_triton:
@@ -1144,7 +1264,10 @@ class DualMWNSteering:
                         torch.set_float32_matmul_precision("highest")
 
                 fd_wins = self._next_train_windows(self.cfg.n_fd_windows)
-                dirs_fd = {"qmap": v_qmap_clean, "eqtl": v_eqtl_ema}
+                if self.cfg.mode == "dual_split":
+                    dirs_fd = {"qmap": v_qmap_clean, "eqtl": v_eqtl_ema}
+                else:
+                    dirs_fd = {"eqtl": v_eqtl_ema}
                 s_qmap_chunks, s_eqtl_chunks = [], []
                 fd_chk = None
 
@@ -1163,53 +1286,78 @@ class DualMWNSteering:
                                 fp, x, y, self.tree_loss_fd, module.target_w[self.di],
                                 dirs_fd, scores, mf,
                             )
-                        s128_q = PB.sum_bins(scores["qmap"], BIN128)  # (B, 768, 4096)
+                        if "qmap" in scores:
+                            s128_q = PB.sum_bins(scores["qmap"], BIN128)  # (B, 768, 4096)
+                            s17_q = torch.einsum("gt,btl->blg", self.group_mean_mat_t, s128_q).float()
+                            s_qmap_chunks.append(s17_q.cpu())
+                            del s128_q, s17_q
                         s128_e = PB.sum_bins(scores["eqtl"], BIN128)
-                        s17_q = torch.einsum("gt,btl->blg", self.group_mean_mat_t, s128_q).float()
                         s17_e = torch.einsum("gt,btl->blg", self.group_mean_mat_t, s128_e).float()
-                        s_qmap_chunks.append(s17_q.cpu())
                         s_eqtl_chunks.append(s17_e.cpu())
-                        del x, y, scores, s128_q, s128_e, s17_q, s17_e
+                        del x, y, scores, s128_e, s17_e
 
                 if not torch.equal(fp.flat(), theta0):
                     raise RuntimeError("DualMWNSteering: trunk parameters drifted during FD Jv!")
-                fd_rel_q = float(fd_chk["qmap"]["rel_diff"])
                 fd_rel_e = float(fd_chk["eqtl"]["rel_diff"])
-                if max(fd_rel_q, fd_rel_e) > self.cfg.max_fd_rel_err:
-                    raise RuntimeError(
-                        f"FD sum-check failed: qmap={fd_rel_q:.4f}, eqtl={fd_rel_e:.4f} > {self.cfg.max_fd_rel_err}"
-                    )
+                if self.cfg.mode == "dual_split":
+                    fd_rel_q = float(fd_chk["qmap"]["rel_diff"])
+                    if max(fd_rel_q, fd_rel_e) > self.cfg.max_fd_rel_err:
+                        raise RuntimeError(
+                            f"FD sum-check failed: qmap={fd_rel_q:.4f}, eqtl={fd_rel_e:.4f} > {self.cfg.max_fd_rel_err}"
+                        )
+                else:
+                    fd_rel_q = float("nan")
+                    if fd_rel_e > self.cfg.max_fd_rel_err:
+                        raise RuntimeError(
+                            f"FD sum-check failed: eqtl={fd_rel_e:.4f} > {self.cfg.max_fd_rel_err}"
+                        )
                 sec_fd = time.time() - t0
 
-                # --- (E) Fit Assay-Split Annot-MWN (200 full-batch Adam steps) ---
+                # --- (E) Fit Annotation-Input MWN (200 full-batch Adam steps) ---
                 t0 = time.time()
                 rows_fd = torch.as_tensor(fd_wins, dtype=torch.long)
                 x_fd = self.features_z_fp16[rows_fd].reshape(-1, self.n_feat).to(device=device, dtype=torch.float32)
                 nm_fd = (~self.lowmap_mask[rows_fd]).reshape(-1).to(device=device)
-                sq_fd = torch.cat(s_qmap_chunks, dim=0).reshape(-1, len(self.group_names)).to(device=device)
                 se_fd = torch.cat(s_eqtl_chunks, dim=0).reshape(-1, len(self.group_names)).to(device=device)
 
-                fit_stats = fit_assay_split_mwn(
-                    self.mwn,
-                    x_fd,
-                    nm_fd,
-                    sq_fd,
-                    se_fd,
-                    self.group_to_assay_t,
-                    self.group_counts_t,
-                    lambda_reg=self.cfg.lambda_reg,
-                    steps=self.cfg.mwn_steps,
-                    lr=self.cfg.mwn_lr,
-                    lowmap_val=self.cfg.lowmap_weight,
-                )
-                del x_fd, nm_fd, sq_fd, se_fd, s_qmap_chunks, s_eqtl_chunks
+                if self.cfg.mode == "dual_split":
+                    sq_fd = torch.cat(s_qmap_chunks, dim=0).reshape(-1, len(self.group_names)).to(device=device)
+                    fit_stats = fit_assay_split_mwn(
+                        self.mwn,
+                        x_fd,
+                        nm_fd,
+                        sq_fd,
+                        se_fd,
+                        self.group_to_assay_t,
+                        self.group_counts_t,
+                        lambda_reg=self.cfg.lambda_reg,
+                        steps=self.cfg.mwn_steps,
+                        lr=self.cfg.mwn_lr,
+                        lowmap_val=self.cfg.lowmap_weight,
+                    )
+                    del sq_fd
+                else:
+                    fit_stats = fit_single_mwn(
+                        self.mwn,
+                        x_fd,
+                        nm_fd,
+                        se_fd,
+                        self.group_to_assay_t,
+                        self.group_counts_t,
+                        lambda_reg=self.cfg.lambda_reg,
+                        steps=self.cfg.mwn_steps,
+                        lr=self.cfg.mwn_lr,
+                        lowmap_val=self.cfg.lowmap_weight,
+                    )
+                del x_fd, nm_fd, se_fd, s_qmap_chunks, s_eqtl_chunks
 
                 # --- (F) Exact corpus-wide normalization & rich logging ---
                 corpus_stats, bin8_df = self._compute_corpus_norm_and_stats()
                 sec_mwn = time.time() - t0
 
             # Update persistent state
-            self.v_qmap_prev = v_qmap_clean.detach().cpu()
+            if v_qmap_clean is not None:
+                self.v_qmap_prev = v_qmap_clean.detach().cpu()
             self.v_eqtl_ema = v_eqtl_ema.detach().cpu()
             self.v_eqtl_prev = v_eqtl_ema.detach().cpu()
             self.last_refresh_epoch = int(epoch)
@@ -1221,8 +1369,8 @@ class DualMWNSteering:
                 "cos_vqmap_prev": cos_vqmap_prev,
                 "cos_veqtl_prev": cos_veqtl_prev,
                 "cos_veqtl_raw_vs_ema": cos_veqtl_raw_ema,
-                "abs_cos_vqmap_u": qmap_orth_cos[0],
-                "abs_cos_vqmap_self": qmap_orth_cos[1],
+                "abs_cos_vqmap_u": qmap_orth_cos[0] if qmap_orth_cos else float("nan"),
+                "abs_cos_vqmap_self": qmap_orth_cos[1] if qmap_orth_cos else float("nan"),
                 "abs_cos_veqtl_u": eqtl_orth_cos[0],
                 "abs_cos_veqtl_self": eqtl_orth_cos[1],
                 "fd_sumcheck_qmap": fd_rel_q,
@@ -1237,11 +1385,13 @@ class DualMWNSteering:
                 "seconds_total": round(time.time() - t_all, 2),
             }
             self._write_logs(epoch, rec, bin8_df)
+            orth_max = max(qmap_orth_cos + eqtl_orth_cos)
+            fd_str = f"({fd_rel_q:.3e},{fd_rel_e:.3e})" if self.cfg.mode == "dual_split" else f"{fd_rel_e:.3e}"
             print(
-                f"[DualMWN ep={epoch}] done in {rec['seconds_total']:.1f}s "
+                f"[DualMWN:{self.cfg.mode} ep={epoch}] done in {rec['seconds_total']:.1f}s "
                 f"(u={sec_u:.1f}s qmap={sec_qmap:.1f}s eqtl={sec_eqtl:.1f}s[act={n_eqtl_active}/{n_eqtl_scored}] "
                 f"fd={sec_fd:.1f}s mwn={sec_mwn:.1f}s) | "
-                f"orth_max={max(qmap_orth_cos + eqtl_orth_cos):.2e} fd_err=({fd_rel_q:.3e},{fd_rel_e:.3e}) | "
+                f"orth_max={orth_max:.2e} fd_err={fd_str} | "
                 f"ESS={rec['ess_all']:.4f} sat={rec['sat_frac']*100:.2f}% "
                 f"w=[{rec['w_p05']:.2f}..{rec['w_p95']:.2f}] r_prev={rec['r_w_prev_all']:.3f}",
                 flush=True,
@@ -1317,7 +1467,7 @@ class DualMWNSteering:
         b8_cnt = np.zeros(len(BIN8_CLASSES), dtype=np.int64)
 
         nc_mask_t = torch.zeros(n_groups, device=device, dtype=torch.bool)
-        nc_mask_t[self.mwn.nonchip_idx] = True
+        nc_mask_t[torch.as_tensor(self.nonchip_group_idx, device=device, dtype=torch.long)] = True
         ch_mask_t = ~nc_mask_t
 
         for i0 in range(0, self.n_cache_win, chunk_wins):
@@ -1470,11 +1620,31 @@ class DualMWNSteering:
             index=False,
             float_format="%.5f",
         )
+        # Save lightweight (~15 KB) per-refresh MWN snapshot for offline 18x17 analysis & parity checks
+        snap_path = os.path.join(self.out_dir, f"mwn_state_ep{epoch}.pt")
+        snap_tmp = f"{snap_path}.tmp"
+        torch.save(
+            {
+                "epoch": int(epoch),
+                "mode": self.cfg.mode,
+                "mwn": {k: v.detach().cpu() for k, v in self.mwn.state_dict().items()},
+                "corpus_mean_z": self.corpus_mean_z.detach().cpu(),
+                "corpus_mean_w": self.corpus_mean_w.detach().cpu(),
+                "group_names": list(self.group_names),
+                "group_to_assay": self.group_to_assay.copy(),
+                "group_counts": self.group_counts.copy(),
+                "n_feat": int(self.n_feat),
+                "lowmap_weight": float(self.cfg.lowmap_weight),
+            },
+            snap_tmp,
+        )
+        os.replace(snap_tmp, snap_path)
 
     # -- Checkpoint state ----------------------------------------------------------
 
     def state_dict(self) -> dict:
         return {
+            "mode": self.cfg.mode,
             "mwn": self.mwn.state_dict(),
             "corpus_mean_z": self.corpus_mean_z.detach().cpu(),
             "corpus_mean_w": self.corpus_mean_w.detach().cpu(),
@@ -1490,6 +1660,11 @@ class DualMWNSteering:
         }
 
     def load_state_dict(self, s: dict) -> None:
+        saved_mode = s.get("mode", "dual_split")
+        if saved_mode != self.cfg.mode:
+            raise ValueError(
+                f"DualMWNSteering mode mismatch on resume: ckpt={saved_mode!r}, cfg={self.cfg.mode!r}"
+            )
         self.mwn.load_state_dict(s["mwn"])
         self.mwn.eval()
         self.corpus_mean_z.copy_(s["corpus_mean_z"].to(self.device))

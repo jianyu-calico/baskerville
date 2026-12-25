@@ -31,12 +31,15 @@ from baskerville.dual_mwn_steering import (
     ASSAY_NAMES,
     BIN8_CLASSES,
     AssaySplitAnnotMWN,
+    DualMWNConfig,
     DualMWNSteering,
+    SingleAnnotMWN,
     apply_corpus_stabilization,
     compute_eqtl_batched_grads,
     compute_sparse_adjoint_and_val,
     cos_f64,
     fit_assay_split_mwn,
+    fit_single_mwn,
     project_orth_f64,
     stabilize_weights,
 )
@@ -423,11 +426,15 @@ def test_leakage_and_rc_alignment(tmp_path):
 
     # 3. Leakage check: fold0 seq_index passed to batch_weights must raise!
     dm = DualMWNSteering(base_cfg, tr_ds, st_ds, loss_p, torch.device("cpu"))
+    # Calling batch_weights before first refresh must fail loudly
+    bad_bd = BatchData(sequence=torch.zeros(1, 4, 512), seq_index=torch.tensor([0]), rc=torch.tensor([False]))
+    with pytest.raises(RuntimeError, match="before first refresh"):
+        dm.batch_weights(bad_bd, torch.device("cpu"))
+    dm.last_refresh_epoch = 1
     # Give MWN non-zero weights so forward vs RC are distinct
     with torch.no_grad():
         for p in dm.mwn.parameters():
             p.normal_(0.0, 0.3)
-    bad_bd = BatchData(sequence=torch.zeros(1, 4, 512), seq_index=torch.tensor([0]), rc=torch.tensor([False]))
     with pytest.raises(RuntimeError, match="LEAKAGE"):
         dm.batch_weights(bad_bd, torch.device("cpu"))
 
@@ -588,3 +595,276 @@ def test_end_to_end_hound_train_pl_schedulefree_and_resume(tmp_path):
     assert np.isfinite(float(mlog2.loc[1, "cos_vqmap_prev"]))
     assert np.isfinite(float(mlog2.loc[1, "cos_veqtl_prev"]))
     assert np.isfinite(float(mlog2.loc[1, "r_w_prev_all"]))
+
+
+# -- 5. Round 11 Proposal 1: Pure eQTL all-17g mode + cadence + freeze + resume ---
+
+
+def test_single_annot_mwn_1929_params_and_fit():
+    torch.manual_seed(11)
+    N, F, G = 2048, 18, 17
+    g2a = np.array([5, 5, 5, 5, 5, 5, 5, 5, 1, 2, 4, 3, 0, 2, 0, 0, 1], dtype=np.int64)
+    gcounts = np.array([16, 32, 16, 24, 24, 24, 8, 16, 48, 36, 48, 90, 79, 88, 55, 64, 100], dtype=np.int64)
+    mwn = SingleAnnotMWN(n_feat=F, n_groups=G, emb_dim=8, hidden=64)
+    n_params = sum(p.numel() for p in mwn.parameters())
+    assert n_params == 1929, f"Expected exact 1,929 params for Annot-MWN 17g, got {n_params}"
+
+    x = torch.randn(N, F)
+    nm = torch.ones(N, dtype=torch.bool)
+    nm[:100] = False
+    s_eqtl = torch.randn(N, G)
+    g2a_t = torch.as_tensor(g2a, dtype=torch.long)
+    gc_t = torch.as_tensor(gcounts, dtype=torch.float32)
+
+    stats = fit_single_mwn(mwn, x, nm, s_eqtl, g2a_t, gc_t, lambda_reg=0.20, steps=40, lr=5e-3, lowmap_val=0.10)
+    assert stats["rms_s_eqtl_all17"] > 0.0
+    with torch.no_grad():
+        z = mwn(x)
+        w, _ = stabilize_weights(z, nm, g2a_t, gc_t, lowmap_val=0.10)
+    assert w.shape == (N, G)
+    assert torch.allclose(w[~nm], torch.full_like(w[~nm], 0.10))
+    for a in range(len(ASSAY_NAMES)):
+        gm = g2a_t == a
+        wa = nm.float().unsqueeze(1) * gc_t[gm].unsqueeze(0)
+        mean_a = float((w[:, gm] * wa).sum() / wa.sum())
+        assert abs(mean_a - 1.0) < 1e-5
+    # Verify non-trivial weights learned across BOTH ChIP and non-ChIP groups
+    assert float(w[nm][:, g2a == 5].std()) > 1e-3
+    assert float(w[nm][:, g2a != 5].std()) > 1e-3
+
+
+def test_eqtl_all17_zero_fold1_leakage_and_cadence(tmp_path):
+    fx = _make_toy_e022_fixture(tmp_path)
+    tr_ds = dataset.SeqDataset(fx["hg_dir"], split_label="train", mode="train", fold=0, cross=0)
+    st_ds = dataset.SeqDataset(fx["hg_dir"], split_label="valid", mode="eval", fold=0, cross=0)
+    loss_p = {"loss": "poisson_tree", "split_step": 0.09, "split_knee": 4, "weight_range": 1, "weight_exp": 1}
+
+    base_cfg = {
+        "mode": "eqtl_all17",
+        "cache_dir": fx["cache_dir"],
+        "eqtl_pairs_tsv": fx["eqtl_tsv"],
+        "genes_bed": fx["genes_bed"],
+        "dataset": 0,
+        "start_epoch": 4,
+        "refresh_every": 2,
+        "end_epoch": 32,
+        "n_fd_windows": 128,
+        "enforce_ieee_triton": False,
+    }
+
+    # Refuses qmap_windows_tsv in eqtl_all17 mode
+    with pytest.raises(ValueError, match="LEAKAGE"):
+        DualMWNConfig.from_dict({**base_cfg, "qmap_windows_tsv": fx["qmap_tsv"]})
+
+    # Refuses non-None steer_ds (fold1) in eqtl_all17 mode
+    with pytest.raises(ValueError, match="LEAKAGE"):
+        DualMWNSteering(base_cfg, tr_ds, st_ds, loss_p, torch.device("cpu"))
+
+    # Refuses fold1 eQTL pairs in eqtl_pairs_tsv
+    bad_e = pd.read_csv(fx["eqtl_tsv"], sep="\t")
+    bad_e.loc[0, "split"] = "fold1"
+    bad_e_p = tmp_path / "bad_e_f1.tsv"
+    bad_e.to_csv(bad_e_p, sep="\t", index=False)
+    with pytest.raises(ValueError, match="LEAKAGE"):
+        DualMWNSteering({**base_cfg, "eqtl_pairs_tsv": str(bad_e_p)}, tr_ds, None, loss_p, torch.device("cpu"))
+
+    # Exact cadence & freeze schedule check over ep 0..79
+    dm = DualMWNSteering(base_cfg, tr_ds, None, loss_p, torch.device("cpu"))
+    assert dm.steer_ds is None and dm.qmap_df is None and dm.qmap_loss is None
+    assert isinstance(dm.mwn, SingleAnnotMWN)
+
+    due_eps = []
+    for ep in range(80):
+        assert dm.active_for(0, ep) == (ep >= 4)
+        assert not dm.active_for(1, ep)  # mm10 strictly unweighted
+        if dm.due(ep):
+            due_eps.append(ep)
+            dm.last_refresh_epoch = ep
+    expected_eps = list(range(4, 33, 2))  # 4, 6, ..., 32 (15 refreshes)
+    assert due_eps == expected_eps and len(due_eps) == 15
+
+
+def test_eqtl_all17_e2e_freeze_and_leg1_leg2_resume(tmp_path):
+    """End-to-end test of Round 11 Proposal 1 (`eqtl_all17`):
+      - Leg 1 runs ep 0..4 with `start_epoch=1, refresh_every=2, end_epoch=3`:
+          ep0: uniform warmup
+          ep1: refresh #1
+          ep2: skip refresh (uses ep1 MWN)
+          ep3: refresh #2 (final refresh)
+          ep4: frozen phase (0 refreshes, uses ep3 MWN)
+      - Leg 2 resumes from `last.ckpt` for ep 5..6 (frozen phase):
+          * restores frozen ep3 MWN params & corpus_mean_z/w BIT-FOR-BIT
+          * performs ZERO refreshes on ep 5..6
+          * produces BIT-FOR-BIT identical batch_weights as Leg 1
+          * preserves Schedule-Free AdamW opt.train()/opt.eval() state
+      - Also tests mid-refresh-phase resume (stop after ep1, resume ep2..3).
+    """
+    from baskerville.scripts import hound_train_pl
+    from baskerville.lightning.module import SeqNNModule
+
+    fx = _make_toy_e022_fixture(tmp_path)
+    out_dir = tmp_path / "r11_run"
+    params = {
+        "train": {
+            "batch_size": 2,
+            "optimizer": "adamw",
+            "schedule": "free",
+            "learning_rate": 0.005,
+            "warmup_steps": 10,
+            "train_epochs_max": 2,  # Phase A: ep 0..1 (mid-refresh resume test)
+            "patience": 80,
+            "loss": "poisson_tree",
+            "split_step": 0.09,
+            "split_knee": 4,
+            "weight_range": 1,
+            "weight_exp": 1,
+            "qmap_form": "proj",
+            "qmap_weight": [0.057, 0.02772],
+            "mix_dtype": "bfloat16",
+            "seed": 1,
+            "num_workers": 0,
+            "num_eval_workers": 0,
+            "compile": False,
+            "progress_bar": False,
+            "eval_prep_batches": 2,
+            "save_epochs": [1, 3, 6],
+            "stop_stat": {"r": 1},
+            "dual_mwn_steering": {
+                "mode": "eqtl_all17",
+                "cache_dir": fx["cache_dir"],
+                "eqtl_pairs_tsv": fx["eqtl_tsv"],
+                "genes_bed": fx["genes_bed"],
+                "dataset": 0,
+                "start_epoch": 1,
+                "refresh_every": 2,
+                "end_epoch": 3,
+                "lambda_reg": 0.20,
+                "n_u_windows": 4,
+                "n_eqtl_pairs": 8,
+                "n_fd_windows": 8,
+                "eqtl_margin": 1.0,
+                "fd_eps_rel": 1e-4,
+                "max_fd_rel_err": 0.10,
+                "mwn_steps": 25,
+                "mwn_lr": 5e-3,
+                "fd_batch_size": 2,
+                "eqtl_fwd_pairs": 4,
+                "eqtl_bwd_pairs": 2,
+                "probe_windows": 6,
+                "enforce_ieee_triton": False,
+            },
+        },
+        "model": {
+            "seq_length": 512,
+            "act_func": "silu",
+            "trunk": [
+                {"name": "ConvDNA", "out_channels": 8, "kernel_size": 5, "pool_size": 2},
+                {"name": "ConvTower", "in_channels": 8, "out_channels": 8, "kernel_size": 3, "divisible_by": 4, "pool_size": 2, "repeat": 2},
+            ],
+            "head_human": {"name": "Final", "in_channels": 8, "num_targets": fx["n_t_hg"]},
+            "head_mouse": {"name": "Final", "in_channels": 8, "num_targets": 20},
+        },
+    }
+    p_path = tmp_path / "params_r11.json"
+
+    # Phase A: ep 0..1 (ep0 uniform, ep1 refresh #1)
+    p_path.write_text(json.dumps(params))
+    mod_a = hound_train_pl.main([
+        "-o", str(out_dir), "--fold", "0", "--cross", "0",
+        "--accelerator", "cpu", "--devices", "1",
+        str(p_path), fx["hg_dir"], fx["mm_dir"],
+    ])
+    assert mod_a.steer_data is None and mod_a.dual_mwn.steer_ds is None
+    assert mod_a.dual_mwn.last_refresh_epoch == 1
+    assert (out_dir / "model_ep1.pth").exists()
+    assert (out_dir / "mwn_state_ep1.pt").exists()
+
+    # Phase B (Leg 1 continuation): resume ep 2..4 (ep2 skip, ep3 refresh #2, ep4 frozen!)
+    params["train"]["train_epochs_max"] = 5
+    p_path.write_text(json.dumps(params))
+    refreshes_b = []
+    orig_refresh = DualMWNSteering.refresh
+
+    def _spy_refresh_b(self, module, epoch):
+        refreshes_b.append(epoch)
+        return orig_refresh(self, module, epoch)
+
+    DualMWNSteering.refresh = _spy_refresh_b
+    try:
+        mod_b = hound_train_pl.main([
+            "-o", str(out_dir), "--fold", "0", "--cross", "0",
+            "--accelerator", "cpu", "--devices", "1",
+            str(p_path), fx["hg_dir"], fx["mm_dir"],
+        ])
+    finally:
+        DualMWNSteering.refresh = orig_refresh
+
+    assert refreshes_b == [3], f"Expected single refresh at ep 3, got {refreshes_b}"
+    assert mod_b.dual_mwn.last_refresh_epoch == 3
+    assert (out_dir / "model_ep3.pth").exists()
+    assert (out_dir / "mwn_state_ep3.pt").exists()
+    assert not (out_dir / "mwn_state_ep2.pt").exists()
+    assert not (out_dir / "mwn_state_ep4.pt").exists()
+
+    # Capture frozen ep-3 MWN state & sample batch_weights from Leg 1
+    ep3_state_leg1 = {k: v.detach().cpu().clone() for k, v in mod_b.dual_mwn.mwn.state_dict().items()}
+    ep3_mz_leg1 = mod_b.dual_mwn.corpus_mean_z.detach().cpu().clone()
+    ep3_mw_leg1 = mod_b.dual_mwn.corpus_mean_w.detach().cpu().clone()
+    probe_tr = dataset.SeqDataset(fx["hg_dir"], split_label="train", mode="train", fold=0, cross=0)
+    probe_bd = BatchData.collate([probe_tr[(0, 0, False)], probe_tr[(1, 0, True)]])
+    w_leg1 = mod_b.dual_mwn.batch_weights(probe_bd, torch.device("cpu")).clone()
+
+    # Phase C (Leg 2 resume in frozen phase): resume ep 5..6 -> ZERO refreshes, bit-for-bit frozen MWN!
+    params["train"]["train_epochs_max"] = 7
+    p_path.write_text(json.dumps(params))
+    refreshes_c = []
+    step_modes_c = []
+
+    def _spy_refresh_c(self, module, epoch):
+        refreshes_c.append(epoch)
+        return orig_refresh(self, module, epoch)
+
+    orig_step = SeqNNModule.training_step
+
+    def _spy_step_c(self, batch, batch_idx):
+        if batch_idx == 0:
+            opt = self._raw_optimizer()
+            step_modes_c.append((self.current_epoch, bool(opt.param_groups[0]["train_mode"]), bool(self.model.training)))
+        return orig_step(self, batch, batch_idx)
+
+    DualMWNSteering.refresh = _spy_refresh_c
+    SeqNNModule.training_step = _spy_step_c
+    try:
+        mod_c = hound_train_pl.main([
+            "-o", str(out_dir), "--fold", "0", "--cross", "0",
+            "--accelerator", "cpu", "--devices", "1",
+            str(p_path), fx["hg_dir"], fx["mm_dir"],
+        ])
+    finally:
+        DualMWNSteering.refresh = orig_refresh
+        SeqNNModule.training_step = orig_step
+
+    assert refreshes_c == [], f"Expected ZERO refreshes in frozen Leg 2, got {refreshes_c}"
+    assert step_modes_c == [(5, True, True), (6, True, True)], f"Schedule-Free state drift on Leg 2: {step_modes_c}"
+    assert mod_c.dual_mwn.last_refresh_epoch == 3
+    assert (out_dir / "model_ep6.pth").exists()
+    assert not mod_c.loss_nan
+
+    # Bit-for-bit parity of frozen MWN parameters, corpus stats, and batch_weights across Leg 1 -> Leg 2
+    for k, v1 in ep3_state_leg1.items():
+        assert torch.equal(v1, mod_c.dual_mwn.mwn.state_dict()[k].detach().cpu()), f"MWN param {k} drifted!"
+    assert torch.equal(ep3_mz_leg1, mod_c.dual_mwn.corpus_mean_z.detach().cpu())
+    assert torch.equal(ep3_mw_leg1, mod_c.dual_mwn.corpus_mean_w.detach().cpu())
+    w_leg2 = mod_c.dual_mwn.batch_weights(probe_bd, torch.device("cpu"))
+    assert torch.equal(w_leg1, w_leg2), "batch_weights drifted across Leg 1 -> Leg 2 resume!"
+
+    # Verify mwn_log.tsv integrity across all 3 resumes
+    mlog = pd.read_csv(out_dir / "mwn_log.tsv", sep="\t")
+    assert list(mlog["epoch"].astype(int)) == [1, 3]
+    assert (mlog["abs_cos_veqtl_u"] <= 1e-6).all()
+    assert (mlog["abs_cos_veqtl_self"] <= 1e-6).all()
+    assert (mlog["seconds_qmap"] == 0.0).all()
+    assert mlog["fd_sumcheck_qmap"].isna().all()
+    assert (mlog["fd_sumcheck_eqtl"] <= 0.10).all()
+    for a in ASSAY_NAMES:
+        assert ((mlog[f"mean_w_{a}"] - 1.0).abs() < 1e-4).all()

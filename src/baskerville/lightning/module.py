@@ -278,11 +278,14 @@ class SeqNNModule(pl.LightningModule):
         if p.get("dual_mwn_steering"):
             if self.trainer.world_size != 1:
                 raise ValueError("dual_mwn_steering supports one device")
-            if self.steer_data is None:
+            dm_cfg = p["dual_mwn_steering"]
+            dm_mode = dm_cfg.get("mode", "dual_split")
+            if dm_mode != "eqtl_all17" and self.steer_data is None:
                 raise ValueError("dual_mwn_steering needs the steering (valid) dataset")
+            if dm_mode == "eqtl_all17" and self.steer_data is not None:
+                raise ValueError("LEAKAGE: eqtl_all17 mode must not receive steer_data (fold1)")
             if self.lw.any:
                 raise ValueError("dual_mwn_steering cannot be combined with static loss_weights")
-            dm_cfg = p["dual_mwn_steering"]
             dm_di = int(dm_cfg.get("dataset", 0))
             self.dual_mwn = DualMWNSteering(
                 dm_cfg,
@@ -465,6 +468,18 @@ class SeqNNModule(pl.LightningModule):
         ):
             # Runs strictly at opt.eval() + model.eval() BEFORE switching back to train mode
             self.dual_mwn.refresh(self, self.current_epoch)
+        elif (
+            self.dual_mwn is not None
+            and self._pending is None
+            and self.dual_mwn.cfg.end_epoch is not None
+            and self.current_epoch > self.dual_mwn.cfg.end_epoch
+            and self.trainer.is_global_zero
+        ):
+            print(
+                f"[DualMWN:{self.dual_mwn.cfg.mode} ep={self.current_epoch}] FROZEN "
+                f"(using converged ep={self.dual_mwn.last_refresh_epoch} MWN & corpus norm; 0 refreshes)",
+                flush=True,
+            )
         self.model.train()
         if self.schedule == "free":
             self._raw_optimizer().train()

@@ -125,16 +125,18 @@ def build_datasets(args, params, parser):
             cross=args.cross,
         )
     elif train_params.get("dual_mwn_steering"):
-        dm_di = int(train_params["dual_mwn_steering"].get("dataset", 0))
-        steer_data = dataset.SeqDataset(
-            args.data_dirs[dm_di],
-            split_label="valid",
-            mode="eval",
-            extra_crop_bp=extra_crop_bp,
-            extra_crop_bins=extra_crop_bins,
-            fold=args.fold,
-            cross=args.cross,
-        )
+        dm_cfg = train_params["dual_mwn_steering"]
+        if dm_cfg.get("mode", "dual_split") != "eqtl_all17":
+            dm_di = int(dm_cfg.get("dataset", 0))
+            steer_data = dataset.SeqDataset(
+                args.data_dirs[dm_di],
+                split_label="valid",
+                mode="eval",
+                extra_crop_bp=extra_crop_bp,
+                extra_crop_bins=extra_crop_bins,
+                fold=args.fold,
+                cross=args.cross,
+            )
     return train_data, eval_data, steer_data
 
 

@@ -235,6 +235,28 @@ class GeneExonIndex:
         exon_sums = torch.matmul(u, mat_t)  # (T_rna, G)
         return torch.log2(exon_sums + 1.0)
 
+    def gene_log1p_native(
+        self,
+        cov_b: torch.Tensor,
+        seq_idx: int,
+        is_rc: bool,
+    ) -> Optional[torch.Tensor]:
+        """Compute bounded log1p(sum_exons(cov)) directly in native sum_sqrt output space.
+
+        Avoids differentiating through E022's quadratic/quartic inverse transform so
+        gradients stay strictly bounded (<= 1.0) everywhere.
+        """
+        entry = self.window_exons.get(seq_idx)
+        if entry is None:
+            return None
+        union_bins_np, mat_np = entry
+        bins_np = (self.target_length - 1) - union_bins_np if is_rc else union_bins_np
+        bins_t = torch.as_tensor(bins_np, dtype=torch.long, device=cov_b.device)
+        mat_t = torch.as_tensor(mat_np, dtype=torch.float32, device=cov_b.device)
+        sub = cov_b.index_select(0, self.rna_track_idx).index_select(1, bins_t).float().clamp(min=0.0)
+        exon_sums = torch.matmul(sub, mat_t)  # (T_rna, G)
+        return torch.log1p(exon_sums)
+
 
 class GeneExonLoss:
     """Differentiable gene-exon abundance + within-group cross-tissue specificity MSE."""
@@ -348,6 +370,7 @@ class OnlineEnsembleDistill:
         self.delta_gene_floor = float(dcfg.get("gene_norm_floor", 0.05))
         self.delta_cov_floor = float(dcfg.get("cov_norm_floor", 0.05))
         self.delta_max_ratio = float(dcfg.get("max_ratio", 20.0))
+        self.delta_gene_space = str(dcfg.get("gene_space", "untransformed"))
         self.delta_peak_power = float(dcfg.get("peak_power", 2.0))
         self.pool_width = int(dcfg.get("pool_width", 32))
         self.crop_bp = int(dcfg.get("crop_bp", 0))
@@ -470,17 +493,22 @@ class OnlineEnsembleDistill:
             )
             g_loss_acc = yh.new_zeros((), dtype=torch.float32)
             n_genes = 0
+            expr_fn = (
+                gene_index.gene_log1p_native
+                if self.delta_gene_space == "log1p_native"
+                else gene_index.gene_log2_expr
+            )
             for b in range(B):
                 sidx = int(seq_list[b])
                 irc = bool(rc_list[b])
-                ep_ref = gene_index.gene_log2_expr(yh[b], sidx, irc)
+                ep_ref = expr_fn(yh[b], sidx, irc)
                 if ep_ref is None:
                     continue
-                ep_mut = gene_index.gene_log2_expr(yh_mut[b], sidx, irc)
+                ep_mut = expr_fn(yh_mut[b], sidx, irc)
                 de_pred = ep_mut - ep_ref  # (T_rna, G)
                 with torch.no_grad():
-                    ee_ref = gene_index.gene_log2_expr(y_ens[b], sidx, irc)
-                    ee_mut = gene_index.gene_log2_expr(y_ens_mut[b], sidx, irc)
+                    ee_ref = expr_fn(y_ens[b], sidx, irc)
+                    ee_mut = expr_fn(y_ens_mut[b], sidx, irc)
                     de_ens = ee_mut - ee_ref  # (T_rna, G)
                     # Floor-stabilized per-gene relative MSE gives distal genes equal voice
                     denom_g = (de_ens * de_ens).sum(dim=0) + self.delta_gene_floor

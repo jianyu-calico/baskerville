@@ -130,6 +130,7 @@ def test_ism_delta_mutation_and_loss(tmp_path):
     ed.delta_gene_floor = 0.05
     ed.delta_cov_floor = 0.05
     ed.delta_max_ratio = 20.0
+    ed.delta_gene_space = "log1p_native"
     ed.delta_peak_power = 2.0
     ed.pool_width = 32
     ed.crop_bp = 0
@@ -270,5 +271,25 @@ def test_crn_zero_delta_with_dropout():
     torch.set_rng_state(st)
     y2 = net(x)
     assert (y2 - y1).abs().max().item() == 0.0
+
+
+def test_gene_log1p_native_rc_symmetry_and_bounded_grad(tmp_path):
+    ds, genes_bed = _make_fake_dataset(tmp_path)
+    idx = eqtl_explorer_losses.GeneExonIndex(
+        ds, genes_bed=genes_bed, rna_groups=("gtex", "encode-rna"), device="cpu"
+    )
+    torch.manual_seed(1)
+    # Even at extreme clip_soft=384 values, gradient of log1p_native stays <= 1.0
+    y_fwd = (torch.rand(6, 32) * 500.0).requires_grad_(True)
+    e_fwd = idx.gene_log1p_native(y_fwd, seq_idx=1, is_rc=False)
+    e_fwd.sum().backward()
+    assert torch.isfinite(y_fwd.grad).all()
+    assert y_fwd.grad.abs().max().item() <= 1.0
+
+    sp = torch.tensor(ds.strand_pair, dtype=torch.long)
+    y_rc = torch.flip(y_fwd.detach()[sp], [1])
+    e_rc = idx.gene_log1p_native(y_rc, seq_idx=1, is_rc=True)
+    assert torch.allclose(e_fwd.detach()[sp[:4]], e_rc, atol=1e-5)
+
 
 
